@@ -1,14 +1,18 @@
 """Job alert bot -> Telegram. Runs on GitHub Actions every ~5 min.
 
-Freshness rule (user, 2026-12-04): only jobs posted within the last 30 minutes
-are ever sent. Every source must set job["age_min"]; consider() drops anything
-older than 30 min or with an unknown age (cannot prove fresh = not sent).
+Freshness (user, 2026-12-04): he wants EVERY new ad, delivered promptly — NOT
+a filter. An earlier v2 build dropped jobs older than 30 min; he corrected
+that on 2026-12-04 01:46 EET ("مش انه يوقع وظايف لمجرد ان عدي عليها نص ساعه ...
+عاوز يجيلي كل الاعلانات بس متجيش متاخر"): the 30-min idea is about delivery
+speed (the bot runs every 5 min and must catch jobs fast), not about dropping
+jobs it found late. So consider() sends every new matching job; age_min is
+only recorded and reported (how many sent jobs were already older than 30 min
+when found) so lateness stays visible.
 LinkedIn Gulf-remote note: LinkedIn's own f_WT=2 filter is the only remote
 signal the bot can see — the public search cards and the guest job page do NOT
 contain the workplace type at all (verified 2026-12-04 by reading the real page
-HTML), so a job LinkedIn's index calls remote can still be on-site. The 30-min
-rule is the main guard (the flagged Extensya job was 13 hours old), plus the
-warning note on every Gulf job."""
+HTML), so a job LinkedIn's index calls remote can still be on-site. The
+warning note on every Gulf job is the guard."""
 import json, os, random, re, time, urllib.parse as up
 from datetime import datetime
 from pathlib import Path
@@ -77,17 +81,27 @@ def get(url, **kw):
     return BeautifulSoup(r.text, "html.parser")
 
 
+def get_json(url, params=None):
+    """Same transport as get(), but returns parsed JSON (for JSON APIs)."""
+    time.sleep(0.6)
+    try:
+        from curl_cffi import requests as cr
+        r = cr.get(url, params=params, headers=HEADERS, impersonate="chrome", timeout=25)
+    except ImportError:
+        r = requests.get(url, params=params, headers=HEADERS, timeout=25)
+    r.raise_for_status()
+    return r.json()
+
+
 def txt(el):
     return el.get_text(" ", strip=True) if el else ""
 
 
-# --- freshness: how old is this posting, in minutes? ---
-# User rule: nothing older than 30 minutes is ever sent. Parses the relative
-# times job boards print ("20 minutes ago", "قبل ٢٠ دقيقة", "منذ 5 أيام") and
-# absolute dates ("26 November 2026"). A date with no time is an upper bound:
-# its age is measured from the start of that day, so a job dated today is only
-# fresh while today itself is at most 30 minutes old. Returns None when the
-# text carries no usable time info (caller treats that as "cannot prove fresh").
+# --- age: how old is this posting, in minutes? (telemetry only, NOT a filter) ---
+# Parses the relative times job boards print ("20 minutes ago", "قبل ٢٠ دقيقة",
+# "منذ 5 أيام") and absolute dates ("26 November 2026"). A date with no time
+# is an upper bound: its age is measured from the start of that day. Returns
+# None when the text carries no usable time info.
 _AR_DIGITS = str.maketrans("٠١٢٣٤٥٦٧٨٩", "0123456789")
 _AR_MONTHS = {"يناير": 1, "فبراير": 2, "مارس": 3, "أبريل": 4, "ابريل": 4, "مايو": 5,
               "يونيو": 6, "يوليو": 7, "أغسطس": 8, "اغسطس": 8, "سبتمبر": 9, "أكتوبر": 10,
@@ -144,6 +158,15 @@ def parse_age_minutes(text):
     m = re.search(r"(\d{1,2})\s+(\S+)\s+(\d{4})", t)
     if m and _AR_MONTHS.get(m.group(2)):
         return _age_from_date(int(m.group(3)), _AR_MONTHS[m.group(2)], int(m.group(1)))
+    m = re.search(r"(\d{1,2})/(\d{1,2})/(\d{4})\s+(\d{1,2}):(\d{2})(?::(\d{2}))?", t)
+    if m:
+        # Wuzzuf's postedAt: MM/DD/YYYY HH:MM:SS (US format, exact time)
+        try:
+            dt = datetime(int(m.group(3)), int(m.group(1)), int(m.group(2)),
+                          int(m.group(4)), int(m.group(5)))
+        except ValueError:
+            return None
+        return max(0, int((datetime.now() - dt).total_seconds() // 60))
     m = re.search(r"(\d{4})-(\d{1,2})-(\d{1,2})", t)
     if m:
         return _age_from_date(int(m.group(1)), int(m.group(2)), int(m.group(3)))
@@ -276,6 +299,60 @@ def tanqeeb(kw):
             yield dict(title=txt(a), company="",
                        url=up.urljoin("https://egypt.tanqeeb.com", a["href"]).split("?")[0],
                        source="Tanqeeb", age_min=_age_from_card(a))
+
+
+def wuzzuf_api(keywords):
+    """Wuzzuf via its own JSON API (the one its website uses) — plain HTTPS,
+    no browser. GET /api/job?sort=-postedAt&page[size]=100 returns the newest
+    jobs with exact postedAt + location; we filter client-side by city. This
+    is the fix for Cloudflare blocking the browser scraper on GitHub's IPs:
+    the site's HTML pages and the POST /api/search/job endpoint are both
+    blocked there (403 / 415), but this GET feed answers 200. One request per
+    run — keywords are ignored, the feed covers everything new. (Found via the
+    pywuzzuf client, which documents the same endpoints.)"""
+    def _en(obj):
+        """English name from a Wuzzuf object: .name is Arabic by default,
+        the English one lives in .translations.name.en."""
+        if not isinstance(obj, dict):
+            return ""
+        tr = obj.get("translations") or {}
+        name = tr.get("name") or {}
+        if isinstance(name, dict):
+            return (name.get("en") or obj.get("name") or "").strip().lower()
+        return (obj.get("name") or "").strip().lower()
+
+    try:
+        d = get_json("https://wuzzuf.net/api/job",
+                     params={"sort": "-postedAt", "page[size]": 100})
+    except Exception as e:
+        print(f"[warn] wuzzuf_api: {str(e)[:80]}")
+        return
+    kept = 0
+    for job in d.get("data") or []:
+        a = job.get("attributes") or {}
+        title = (a.get("title") or "").strip()
+        uri = a.get("uri") or ""
+        if not title or not uri:
+            continue
+        loc = a.get("location") or {}
+        city = _en(loc.get("city"))
+        country = _en(loc.get("country"))
+        wa = a.get("workplaceArrangement") or {}
+        wa_tr = wa.get("translations") or {}
+        wa_disp = wa_tr.get("displayed_name") or {}
+        remote = "remote" in (wa_disp.get("en") or wa.get("displayedName") or "").lower()
+        if country and country != "egypt":
+            continue
+        if not remote and city and not any(c in city for c in CAIRO):
+            continue  # on-site outside Cairo/Giza
+        kept += 1
+        yield dict(title=title, company="",
+                   url="https://wuzzuf.net/" + uri,
+                   source="Wuzzuf", age_min=parse_age_minutes(a.get("postedAt") or ""))
+    print(f"[info] wuzzuf_api: newest feed, kept {kept} Cairo/Giza/remote jobs")
+
+
+wuzzuf_api.all_kw = True
 
 
 # NOTE (fixed 2026-12-03): the old plain-requests bayt() is gone — Bayt answers 403
@@ -628,6 +705,8 @@ def _wuzzuf_url(kw):
     return "https://wuzzuf.net/search/jobs/?a=hpb&q=" + up.quote(kw)
 
 
+# Kept for reference only: Cloudflare's challenge never clears on GitHub's
+# IPs, so the browser route is dead there — wuzzuf_api (JSON API) replaced it.
 wuzzuf_b = browser_site("Wuzzuf", _wuzzuf_url, r"/jobs/p/")
 # Bayt: plain requests get 403, so it runs in the shared browser with its job-card selector.
 bayt_b = browser_site("Bayt",
@@ -708,13 +787,13 @@ def generic(name, url_tpl, link_re, base):
 # ⚠️ generic ones are best-effort: verify the URL pattern on each site
 # Fast sources (plain HTTP) — main() runs these in parallel.
 SOURCES = [
-    linkedin, linkedin_arab, jooble, forasna,
+    linkedin, linkedin_arab, jooble, forasna, wuzzuf_api,
 ]
 
 # Browser sources — main() runs these one after another on ONE shared Chromium
 # (get_browser), instead of launching a browser per source.
 BROWSER_SOURCES = [
-    wuzzuf_b, bayt_b, tanqeeb_b, shaghalni_all, jobzella_all,
+    bayt_b, tanqeeb_b, shaghalni_all, jobzella_all,
 ]
 
 
@@ -928,16 +1007,12 @@ def main():
     KEYWORDS, RELEVANT, EXCLUDE = st["keywords"], st["relevant"], st["exclude"]
 
     cands, batch = [], set()
-    dropped = {"age": 0}
+    late = {"n": 0}
 
     def consider(j):
-        """Keep a job only if it is new, not excluded, relevant to your keywords,
-        and posted within the last 30 minutes (user rule). An unknown age cannot
-        prove freshness, so it is dropped too."""
-        age = j.get("age_min")
-        if age is None or age > 30:
-            dropped["age"] += 1
-            return
+        """Keep a job only if it is new, not excluded, and relevant to your keywords.
+        Age is NOT a filter (user correction 2026-12-04): every new matching job
+        goes out, however old; age is only counted so lateness stays visible."""
         low = j["title"].lower()
         key2 = same_job_key(j)
         if (j["url"] in seen or j["url"] in batch
@@ -947,6 +1022,8 @@ def main():
             return
         if not j.get("trusted") and not is_relevant(low):
             return  # title unrelated to your keywords
+        if (j.get("age_min") or 0) > 30:
+            late["n"] += 1
         batch.add(j["url"])
         if key2:
             batch.add(key2)
@@ -1020,7 +1097,7 @@ def main():
     per = Counter(j["source"].split(" ")[0] for j in done)
     left = len(cands) - len(done)
     print(f"{len(done)} {'baseline' if first_run else 'sent'}, {left} waiting for next run, "
-          f"{dropped['age']} dropped as older than 30 min or age unknown, by source: {dict(per)}")
+          f"{late['n']} of the sent jobs were already older than 30 min when found, by source: {dict(per)}")
     state["seen"] = seen_list[-MAX_SEEN:]
     SEEN_FILE.write_text(json.dumps(state, ensure_ascii=False))
 
