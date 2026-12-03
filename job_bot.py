@@ -428,8 +428,10 @@ def shaghalni_all(keywords, browser=None):
                     link = f"{page_url}#job-{it.get('id')}"
                     note = "🔎 اللينك بيفتح نتايج البحث في شغلني (دور على اسم الوظيفة)"
                 age = None
-                for k in ("created_at", "published_at", "posted_at", "date", "created",
-                          "posted_date", "createdAt", "updated_at", "time_ago", "ago"):
+                # human_timestamps is the relative "منذ X" text (finest age);
+                # created_at is a date, which only gives an upper bound.
+                for k in ("human_timestamps", "created_at", "published_at", "posted_at", "date",
+                          "created", "posted_date", "createdAt", "updated_at", "time_ago", "ago"):
                     if it.get(k):
                         age = parse_age_minutes(str(it[k]))
                         if age is not None:
