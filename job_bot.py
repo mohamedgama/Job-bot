@@ -42,7 +42,8 @@ RESTRICTED = ["united states", "u.s.", " usa", "us only", "us-based", "must resi
               "mountain time", "canada", "united kingdom", "uk only", "australia", "europe only",
               "eu only", "right to work", "work authorization", "authorized to work",
               "work authorisation", "citizen", "security clearance",
-              "local presence", "must be local", "hybrid", "on-site", "onsite", "on site", "in-office"]
+              "local presence", "must be local", "hybrid", "on-site", "onsite", "on site", "in-office",
+              "nationals only", "saudi nationals", "emirati nationals", "gcc nationals", "iqama", "saudization"]
 # Skip ads whose title asks for strong English (edit freely)
 EXCLUDE = ["fluent english", "excellent english", "german", "french", "c1", "c2"]
 
@@ -55,7 +56,7 @@ HEADERS = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/
 
 
 def get(url, **kw):
-    time.sleep(1.5)  # be polite, avoid rate limits
+    time.sleep(0.6)  # be polite, avoid rate limits (was 1.5s: with parallel sources it adds up)
     try:
         from curl_cffi import requests as cr  # looks like a real Chrome browser
         r = cr.get(url, headers=HEADERS, impersonate="chrome", timeout=25)
@@ -69,18 +70,30 @@ def txt(el):
     return el.get_text(" ", strip=True) if el else ""
 
 
-def wuzzuf(kw):
-    # Public landing pages (/a/...) are meant for crawlers; use them for English keywords
-    if kw.isascii():
-        slug = "-".join(w.capitalize() for w in kw.split())
-        u = f"https://wuzzuf.net/a/{slug}-Jobs-in-Egypt"
-    else:
-        u = "https://wuzzuf.net/search/jobs/?a=hpb&q=" + up.quote(kw)
-    for h in get(u).select("a[href*='/jobs/p/']"):
-        if len(txt(h)) > 5:
-            card = h.find_parent("div", class_=True)
-            comp = card.select_one("a[href*='/jobs/careers/']") if card else None
-            yield dict(title=txt(h), company=txt(comp), url=h["href"].split("?")[0], source="Wuzzuf")
+# NOTE (fixed 2026-12-03): the old plain-requests wuzzuf() is gone — Wuzzuf answers 403
+# to requests/curl, even with curl_cffi. Only the browser version below (wuzzuf_b)
+# gets through, so that is what runs now.
+
+
+# Medical keywords that are also searched for REMOTE jobs in Arab countries (work from Egypt)
+ARAB_KW_DEFAULT = ["medical claims", "medical approval", "medical scribe",
+                   "medical call center", "home care", "medical case management"]
+ARAB_COUNTRIES = ["Saudi Arabia", "United Arab Emirates", "Kuwait", "Qatar", "Bahrain", "Oman"]
+ARAB_WORDS = ["saudi", "riyadh", "jeddah", "dammam", "khobar", "uae", "emirates", "dubai", "abu dhabi",
+              "sharjah", "ajman", "kuwait", "qatar", "doha", "bahrain", "manama", "oman", "muscat",
+              "jordan", "amman"]
+ARAB_AR = ["السعودية", "الرياض", "جدة", "الإمارات", "دبي", "أبوظبي", "الكويت", "قطر", "الدوحة",
+           "البحرين", "عمان", "مسقط", "الأردن"]
+
+
+def _arab_place(loc):
+    """True if the location text names an Arab country/city (whole words, so 'romania' != 'oman')."""
+    return (any(re.search(r"(?<![a-z])" + re.escape(w) + r"(?![a-z])", loc) for w in ARAB_WORDS)
+            or any(w in loc for w in ARAB_AR))
+
+
+def _arab_kw():
+    return [k for k in KEYWORDS if k in ARAB_KW_DEFAULT]
 
 
 def _ascii_kw():
@@ -104,7 +117,7 @@ def linkedin_get(url):
 def linkedin(kw):  # public guest endpoint, no login
     if kw not in _ascii_kw():
         return
-    time.sleep(random.uniform(2, 5))
+    time.sleep(random.uniform(1, 2.5))
     # r86400 = last 24 hours. Already-seen jobs are skipped, so a blocked run loses nothing:
     # the job is simply picked up on the next run that gets through.
     u = ("https://www.linkedin.com/jobs-guest/jobs/api/seeMoreJobPostings/search?"
@@ -118,11 +131,50 @@ def linkedin(kw):  # public guest endpoint, no login
                        url=a["href"].split("?")[0], source="LinkedIn")
 
 
-def bayt(kw):
-    slug = re.sub(r"\s+", "-", kw.strip().lower())
-    s = get(f"https://www.bayt.com/en/egypt/jobs/{up.quote(slug)}-jobs/")
-    for h in s.select("li[data-js-job] h2 a"):
-        yield dict(title=txt(h), company="", url=up.urljoin("https://www.bayt.com", h["href"]), source="Bayt")
+def linkedin_arab(_keywords):
+    """Remote-only LinkedIn search in the Gulf for the medical keywords (one OR-query per country)."""
+    terms = _arab_kw()
+    if not terms:
+        return
+    query = " OR ".join(f'"{t}"' for t in terms)
+    for country in ARAB_COUNTRIES[:4]:  # 4 requests only, LinkedIn answers 429 to many requests
+        time.sleep(random.uniform(1, 2.5))
+        u = ("https://www.linkedin.com/jobs-guest/jobs/api/seeMoreJobPostings/search?"
+             + up.urlencode({"keywords": query, "location": country, "f_TPR": "r86400",
+                             "f_WT": "2", "sortBy": "DD", "start": 0}))  # f_WT=2 -> remote only
+        try:
+            soup = linkedin_get(u)
+        except Exception as e:
+            print(f"[warn] linkedin gulf {country}: {str(e)[:50]}")
+            continue
+        n = 0
+        for li in soup.select("li"):
+            a = li.select_one("a.base-card__full-link")
+            if a:
+                n += 1
+                yield dict(title=txt(li.select_one(".base-search-card__title")),
+                           company=txt(li.select_one(".base-search-card__subtitle")),
+                           url=a["href"].split("?")[0], source=f"LinkedIn ({country} remote)",
+                           note="⚠️ ريموت في " + country + ". اتأكد إنه مفتوح لشغل من مصر قبل ما تقدم")
+        print(f"[info] linkedin gulf remote {country}: {n} results")
+
+
+linkedin_arab.all_kw = True
+
+
+def tanqeeb(kw):
+    """Tanqeeb answers plain requests fine (200) and its job links are in the HTML,
+    so no browser is needed here — this is the fast replacement for tanqeeb_b."""
+    s = get("https://egypt.tanqeeb.com/jobs/search?keywords=" + up.quote(kw))
+    for a in s.select("a[href*='/jobs-in-egypt/all/jobs/']"):
+        if len(txt(a)) > 5:
+            yield dict(title=txt(a), company="",
+                       url=up.urljoin("https://egypt.tanqeeb.com", a["href"]).split("?")[0],
+                       source="Tanqeeb")
+
+
+# NOTE (fixed 2026-12-03): the old plain-requests bayt() is gone — Bayt answers 403
+# to requests/curl. Only the browser version below (bayt_b) gets through.
 
 
 def jooble(kw):  # official free API: https://jooble.org/api/about
@@ -132,6 +184,8 @@ def jooble(kw):  # official free API: https://jooble.org/api/about
     queries = [{"keywords": kw, "location": "Egypt"}]
     if kw in _ascii_kw():
         queries.append({"keywords": kw + " remote"})  # no location: remote jobs from anywhere
+    if kw in _arab_kw():  # remote jobs in Arab countries that you could do from Egypt
+        queries += [{"keywords": kw + " remote", "location": c} for c in ARAB_COUNTRIES]
     jobs = []
     for q in queries:
         r = requests.post(f"https://jooble.org/api/{key}", json=q, timeout=25)
@@ -161,6 +215,15 @@ def jooble(kw):  # official free API: https://jooble.org/api/about
         note = ""
         if in_cairo:
             pass
+        elif _arab_place(loc):
+            # In the Gulf the place is real, so "remote" must come from the title, the place,
+            # or a clear phrase like "work from home" (a bare "remote" in the text is not enough)
+            gulf_remote = (is_remote or any(x in ttl for x in REMOTE)
+                           or any(x in snip for x in REMOTE_STRONG))
+            if restricted or not gulf_remote:
+                continue  # on-site in the Gulf, or limited to nationals / local presence
+            if not global_ok:
+                note = "⚠️ ريموت في دولة عربية. اتأكد إنه مفتوح لشغل من مصر قبل ما تقدم"
         elif restricted or not is_remote:
             continue  # on-site abroad / other governorate / remote limited to one country
         elif not global_ok:
@@ -194,9 +257,9 @@ def _anchors(pg):
     return pg.eval_on_selector_all("a", "e=>e.map(x=>[x.innerText.trim(), x.href])")
 
 
-def shaghalni_all(keywords):
-    """Shaghalni loads jobs from its own JSON API; we open the page in a browser and read that answer."""
-    from playwright.sync_api import sync_playwright
+def shaghalni_all(keywords, browser=None):
+    """Shaghalni loads jobs from its own JSON API; we open the page in a browser and read that answer.
+    Uses the run's shared browser when given (one Chromium launch per run, not one per source)."""
     # Arabic keywords (max 8) + the newest English ones (max 6)
     kws = [k for k in keywords if not k.isascii()][:8] + [k for k in keywords if k.isascii()][:6]
     got = []
@@ -208,9 +271,7 @@ def shaghalni_all(keywords):
             except Exception:
                 pass
 
-    with sync_playwright() as p:
-        b = p.chromium.launch()
-        pg = b.new_context(user_agent=HEADERS["User-Agent"], locale="ar-EG").new_page()
+    def _run(pg):
         pg.on("response", on_resp)
         job_base = "وظائف"  # confirmed by testing: job pages are shaghalni.com/وظائف/<slug>
         for i, kw in enumerate(kws):
@@ -258,18 +319,33 @@ def shaghalni_all(keywords):
                     note = "🔎 اللينك بيفتح نتايج البحث في شغلني (دور على اسم الوظيفة)"
                 yield dict(title=title, company=str(it.get("employer_name") or ""),
                            url=link, note=note, source="Shaghalni")
-        b.close()
+
+    from playwright.sync_api import sync_playwright
+    if browser is not None:
+        ctx = browser.new_context(user_agent=HEADERS["User-Agent"], locale="ar-EG")
+        try:
+            yield from _run(ctx.new_page())
+        finally:
+            ctx.close()
+    else:  # standalone use: launch our own browser
+        with sync_playwright() as p:
+            b = p.chromium.launch()
+            ctx = b.new_context(user_agent=HEADERS["User-Agent"], locale="ar-EG")
+            try:
+                yield from _run(ctx.new_page())
+            finally:
+                ctx.close()
+                b.close()
 
 
 shaghalni_all.all_kw = True
+shaghalni_all.needs_browser = True
 
 
-def jobzella_all(keywords):
-    """Jobzella is a JavaScript app; first we only look at what it shows (see [info] lines)."""
-    from playwright.sync_api import sync_playwright
-    with sync_playwright() as p:
-        b = p.chromium.launch()
-        pg = b.new_context(user_agent=HEADERS["User-Agent"], locale="en-US").new_page()
+def jobzella_all(keywords, browser=None):
+    """Jobzella is a JavaScript app; first we only look at what it shows (see [info] lines).
+    Uses the run's shared browser when given."""
+    def _run(pg):
         for url in ("https://www.jobzella.com/search/jobs", "https://www.jobzella.com/search/jobs?q=call%20center"):
             pg.goto(url, wait_until="networkidle", timeout=45000)
             pg.wait_for_timeout(2000)
@@ -282,25 +358,87 @@ def jobzella_all(keywords):
                     parts = [x.strip() for x in t.split("\n") if x.strip()]
                     yield dict(title=parts[0], company=parts[1] if len(parts) > 1 else "",
                                url=h.split("?")[0], source="Jobzella")
-        b.close()
+
+    from playwright.sync_api import sync_playwright
+    if browser is not None:
+        ctx = browser.new_context(user_agent=HEADERS["User-Agent"], locale="en-US")
+        try:
+            yield from _run(ctx.new_page())
+        finally:
+            ctx.close()
+    else:  # standalone use: launch our own browser
+        with sync_playwright() as p:
+            b = p.chromium.launch()
+            ctx = b.new_context(user_agent=HEADERS["User-Agent"], locale="en-US")
+            try:
+                yield from _run(ctx.new_page())
+            finally:
+                ctx.close()
+                b.close()
 
 
 jobzella_all.all_kw = True
+jobzella_all.needs_browser = True
 
 
 BROWSER_KW = ["call center", "live chat", "customer service", "customer support",
               "كول سنتر", "خدمة عملاء"]
 
 
-def browser_site(name, make_url, link_re=None):
+# --- shared browser: one Chromium launch per run for every browser source ---
+# (Launching a browser per source was a big part of the slowness.)
+_BROWSER = {"pw": None, "browser": None}
+
+
+def get_browser():
+    """Launch one headless Chromium for the whole run (lazy: only if a browser source runs)."""
+    from playwright.sync_api import sync_playwright
+    if _BROWSER["browser"] is None:
+        _BROWSER["pw"] = sync_playwright().start()
+        _BROWSER["browser"] = _BROWSER["pw"].chromium.launch()
+    return _BROWSER["browser"]
+
+
+def close_browser():
+    try:
+        if _BROWSER["browser"] is not None:
+            _BROWSER["browser"].close()
+        if _BROWSER["pw"] is not None:
+            _BROWSER["pw"].stop()
+    except Exception:
+        pass
+    _BROWSER["browser"] = None
+    _BROWSER["pw"] = None
+
+
+def _iter_source(src, keywords, browser=None):
+    """Yield jobs from one source: all keywords at once if it takes them, else one by one."""
+    if getattr(src, "all_kw", False):
+        if getattr(src, "needs_browser", False):
+            yield from src(keywords, browser=browser)
+        else:
+            yield from src(keywords)
+    else:
+        for kw in keywords:
+            yield from src(kw)
+
+
+def browser_site(name, make_url, link_re=None, selector=None):
     """Open the public page in a real headless Chrome (for sites that reject plain requests).
-    If the site shows a block / challenge page we stop and report it, nothing more."""
-    def run(keywords):
+    Uses the run's shared browser when given; otherwise launches its own.
+    If the site shows a block / challenge page we stop and report it, nothing more.
+    selector: a CSS selector for job links (title = link text) — use it when the page
+    has a known job-card pattern, instead of scanning every anchor."""
+    def run(keywords, browser=None):
         from playwright.sync_api import sync_playwright
-        with sync_playwright() as p:
-            b = p.chromium.launch()
-            ctx = b.new_context(user_agent=HEADERS["User-Agent"], locale="en-US",
-                                viewport={"width": 1366, "height": 900})
+        _own_pw = None
+        if browser is None:  # standalone use: launch our own browser
+            _own_pw = sync_playwright().start()
+            browser = _own_pw.chromium.launch()
+        ctx = None
+        try:
+            ctx = browser.new_context(user_agent=HEADERS["User-Agent"], locale="en-US",
+                                      viewport={"width": 1366, "height": 900})
             pg = ctx.new_page()
             for kw in keywords:
                 if kw not in BROWSER_KW:
@@ -315,14 +453,33 @@ def browser_site(name, make_url, link_re=None):
                     print(f"[warn] {name}: blocked (status {status}, title '{title[:40]}')")
                     break
                 host = up.urlparse(url).netloc
-                for t, h in pg.eval_on_selector_all("a", "e=>e.map(x=>[x.innerText.trim(), x.href])"):
-                    if len(t) > 8 and up.urlparse(h).netloc == host and (link_re is None or re.search(link_re, h)):
-                        parts = [x.strip() for x in t.split("\n") if x.strip()]
-                        yield dict(title=parts[0], company=parts[1] if len(parts) > 1 else "",
-                                   url=h.split("?")[0], source=name)
-            b.close()
+                if selector:
+                    for t, h in pg.eval_on_selector_all(
+                            selector, "els => els.map(e => [e.innerText.trim(), e.href])"):
+                        if len(t) > 5:
+                            yield dict(title=t.split("\n")[0].strip(), company="",
+                                       url=h.split("?")[0], source=name)
+                else:
+                    for t, h in pg.eval_on_selector_all("a", "els => els.map(x => [x.innerText.trim(), x.href])"):
+                        if len(t) > 8 and up.urlparse(h).netloc == host and (link_re is None or re.search(link_re, h)):
+                            parts = [x.strip() for x in t.split("\n") if x.strip()]
+                            yield dict(title=parts[0], company=parts[1] if len(parts) > 1 else "",
+                                       url=h.split("?")[0], source=name)
+        finally:
+            if ctx is not None:
+                try:
+                    ctx.close()
+                except Exception:
+                    pass
+            if _own_pw is not None:
+                try:
+                    browser.close()
+                except Exception:
+                    pass
+                _own_pw.stop()
     run.__name__ = name
     run.all_kw = True
+    run.needs_browser = True
     return run
 
 
@@ -333,7 +490,10 @@ def _wuzzuf_url(kw):
 
 
 wuzzuf_b = browser_site("Wuzzuf", _wuzzuf_url, r"/jobs/p/")
-tanqeeb_b = browser_site("Tanqeeb", lambda kw: "https://egypt.tanqeeb.com/jobs/search?keywords=" + up.quote(kw))
+# Bayt: plain requests get 403, so it runs in the shared browser with its job-card selector.
+bayt_b = browser_site("Bayt",
+                      lambda kw: "https://www.bayt.com/en/egypt/jobs/" + re.sub(r"\s+", "-", kw.strip().lower()) + "-jobs/",
+                      selector="li[data-js-job] h2 a")
 
 
 def _fa(slug):
@@ -402,9 +562,15 @@ def generic(name, url_tpl, link_re, base):
 
 
 # ⚠️ generic ones are best-effort: verify the URL pattern on each site
+# Fast sources (plain HTTP) — main() runs these in parallel.
 SOURCES = [
-    linkedin, jooble, forasna,
-    shaghalni_all,
+    linkedin, linkedin_arab, jooble, forasna, tanqeeb,
+]
+
+# Browser sources — main() runs these one after another on ONE shared Chromium
+# (get_browser), instead of launching a browser per source.
+BROWSER_SOURCES = [
+    wuzzuf_b, bayt_b, shaghalni_all, jobzella_all,
 ]
 
 
@@ -577,6 +743,11 @@ def handle_commands(state):
 
 def main():
     global KEYWORDS, RELEVANT, EXCLUDE
+    try:
+        import curl_cffi  # noqa: F401  (Chrome impersonation: without it Forasna returns 403)
+    except ImportError:
+        print("[warn] curl_cffi is NOT installed: Forasna may return 403. "
+              "Add curl_cffi to requirements (pip install curl_cffi).")
     first_run = not SEEN_FILE.exists()
     state = {}
     if not first_run:
@@ -613,33 +784,65 @@ def main():
     KEYWORDS, RELEVANT, EXCLUDE = st["keywords"], st["relevant"], st["exclude"]
 
     cands, batch = [], set()
-    for src in SOURCES:
-        if time.time() - START > TIME_BUDGET:
-            print("[warn] time budget reached, skipping", getattr(src, "__name__", "src"))
-            continue
-        runs = [KEYWORDS] if getattr(src, "all_kw", False) else KEYWORDS
-        for kw in runs:
+
+    def consider(j):
+        """Keep a job only if it is new, not excluded, and relevant to your keywords."""
+        low = j["title"].lower()
+        key2 = same_job_key(j)
+        if (j["url"] in seen or j["url"] in batch
+                or (key2 and (key2 in seen or key2 in batch))):
+            return
+        if is_excluded(low):
+            return
+        if not j.get("trusted") and not is_relevant(low):
+            return  # title unrelated to your keywords
+        batch.add(j["url"])
+        if key2:
+            batch.add(key2)
+        cands.append(j)
+
+    # Phase 1 — fast HTTP sources in PARALLEL (each is I/O-bound). Before this,
+    # they ran one after another, so one slow/blocked site (e.g. LinkedIn 429
+    # retries) held up everything behind it and TIME_BUDGET skipped the rest.
+    from concurrent.futures import ThreadPoolExecutor, as_completed
+
+    def collect(src):
+        out = []
+        try:
+            for j in _iter_source(src, KEYWORDS):
+                out.append(j)
+        except Exception as e:
+            print(f"[warn] {getattr(src, '__name__', 'src')}: {e}")
+        return getattr(src, "__name__", "src"), out
+
+    with ThreadPoolExecutor(max_workers=5) as ex:
+        futs = {ex.submit(collect, src): src for src in SOURCES}
+        for f in as_completed(futs):
+            _name, jobs = f.result()
+            for j in jobs:
+                consider(j)
             if time.time() - START > TIME_BUDGET:
+                print("[warn] time budget reached, skipping remaining fast sources")
                 break
+
+    # Phase 2 — browser sources, one after another on ONE shared Chromium.
+    # Playwright is not thread-safe, so these stay sequential — but sharing the
+    # browser removes a Chromium launch per source.
+    browser = None
+    try:
+        for src in BROWSER_SOURCES:
+            if time.time() - START > TIME_BUDGET:
+                print("[warn] time budget reached, skipping", getattr(src, "__name__", "src"))
+                continue
+            if browser is None:
+                browser = get_browser()
             try:
-                for j in src(kw):
-                    low = j["title"].lower()
-                    key2 = same_job_key(j)
-                    if (j["url"] in seen or j["url"] in batch
-                            or (key2 and (key2 in seen or key2 in batch))):
-                        continue
-                    if is_excluded(low):
-                        continue
-                    if not j.get("trusted") and not is_relevant(low):
-                        continue  # title unrelated to your keywords
-                    batch.add(j["url"])
-                    if key2:
-                        batch.add(key2)
-                    cands.append(j)
+                for j in _iter_source(src, KEYWORDS, browser=browser):
+                    consider(j)
             except Exception as e:
-                print(f"[warn] {getattr(src, '__name__', 'src')} / {str(kw)[:30]}: {e}")
-                if "403" in str(e):
-                    break  # the site blocks us: do not waste time on its other keywords
+                print(f"[warn] {getattr(src, '__name__', 'src')}: {e}")
+    finally:
+        close_browser()
 
     done = []
     if first_run:  # first run only builds the baseline, no spam
