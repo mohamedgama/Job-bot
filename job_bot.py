@@ -1,5 +1,16 @@
-"""Job alert bot -> Telegram. Runs on GitHub Actions every ~5 min."""
+"""Job alert bot -> Telegram. Runs on GitHub Actions every ~5 min.
+
+Freshness rule (user, 2026-12-04): only jobs posted within the last 30 minutes
+are ever sent. Every source must set job["age_min"]; consider() drops anything
+older than 30 min or with an unknown age (cannot prove fresh = not sent).
+LinkedIn Gulf-remote note: LinkedIn's own f_WT=2 filter is the only remote
+signal the bot can see — the public search cards and the guest job page do NOT
+contain the workplace type at all (verified 2026-12-04 by reading the real page
+HTML), so a job LinkedIn's index calls remote can still be on-site. The 30-min
+rule is the main guard (the flagged Extensya job was 13 hours old), plus the
+warning note on every Gulf job."""
 import json, os, random, re, time, urllib.parse as up
+from datetime import datetime
 from pathlib import Path
 import requests
 from bs4 import BeautifulSoup
@@ -70,6 +81,96 @@ def txt(el):
     return el.get_text(" ", strip=True) if el else ""
 
 
+# --- freshness: how old is this posting, in minutes? ---
+# User rule: nothing older than 30 minutes is ever sent. Parses the relative
+# times job boards print ("20 minutes ago", "قبل ٢٠ دقيقة", "منذ 5 أيام") and
+# absolute dates ("26 November 2026"). A date with no time is an upper bound:
+# its age is measured from the start of that day, so a job dated today is only
+# fresh while today itself is at most 30 minutes old. Returns None when the
+# text carries no usable time info (caller treats that as "cannot prove fresh").
+_AR_DIGITS = str.maketrans("٠١٢٣٤٥٦٧٨٩", "0123456789")
+_AR_MONTHS = {"يناير": 1, "فبراير": 2, "مارس": 3, "أبريل": 4, "ابريل": 4, "مايو": 5,
+              "يونيو": 6, "يوليو": 7, "أغسطس": 8, "اغسطس": 8, "سبتمبر": 9, "أكتوبر": 10,
+              "اكتوبر": 10, "نوفمبر": 11, "ديسمبر": 12}
+_EN_MONTHS = {m: i + 1 for i, m in enumerate(
+    ["january", "february", "march", "april", "may", "june", "july",
+     "august", "september", "october", "november", "december"])}
+
+
+def _age_from_date(y, mo, d):
+    try:
+        dt = datetime(y, mo, d)
+    except ValueError:
+        return None
+    return max(0, int((datetime.now() - dt).total_seconds() // 60))
+
+
+def parse_age_minutes(text):
+    if not text:
+        return None
+    t = str(text).translate(_AR_DIGITS)
+    low = t.lower()
+    if re.search(r"just now|\bnow\b|الآن|الان", low):
+        return 0
+    # Arabic duals / bare singulars carry no digit: ساعتين = 2 hours, يومين = 2 days
+    for pat, mins in ((r"دقيقتين", 2), (r"ساعتين", 120), (r"يومين", 2880),
+                      (r"أسبوعين|اسبوعين", 20160), (r"شهرين", 86400),
+                      (r"an? hour ago|قبل ساعة|منذ ساعة", 60),
+                      (r"an? day ago|قبل يوم|منذ يوم", 1440),
+                      (r"an? minute ago|قبل دقيقة|منذ دقيقة", 1)):
+        if re.search(pat, low):
+            return mins
+    m = re.search(r"(\d+)\s*(minutes?|mins?|دقيقة|دقائق|دقيقه)", low)
+    if m:
+        return int(m.group(1))
+    m = re.search(r"(\d+)\s*(hours?|hrs?|ساعة|ساعات|ساعه)", low)
+    if m:
+        return int(m.group(1)) * 60
+    m = re.search(r"(\d+)\s*(days?|يوم|أيام|ايام)", low)
+    if m:
+        return int(m.group(1)) * 1440
+    m = re.search(r"(\d+)\s*(weeks?|أسبوع|أسابيع|اسبوع)", low)
+    if m:
+        return int(m.group(1)) * 10080
+    m = re.search(r"(\d+)\s*(months?|شهر|أشهر|اشهر)", low)
+    if m:
+        return int(m.group(1)) * 43200
+    if re.search(r"\btoday\b|اليوم", low):
+        now = datetime.now()
+        return now.hour * 60 + now.minute
+    m = re.search(r"(\d{1,2})\s+([A-Za-z]+)\s+(\d{4})", t)
+    if m and _EN_MONTHS.get(m.group(2).lower()):
+        return _age_from_date(int(m.group(3)), _EN_MONTHS[m.group(2).lower()], int(m.group(1)))
+    m = re.search(r"(\d{1,2})\s+(\S+)\s+(\d{4})", t)
+    if m and _AR_MONTHS.get(m.group(2)):
+        return _age_from_date(int(m.group(3)), _AR_MONTHS[m.group(2)], int(m.group(1)))
+    m = re.search(r"(\d{4})-(\d{1,2})-(\d{1,2})", t)
+    if m:
+        return _age_from_date(int(m.group(1)), int(m.group(2)), int(m.group(3)))
+    m = re.search(r"(\d{1,2})/(\d{1,2})/(\d{4})", t)
+    if m:
+        return _age_from_date(int(m.group(3)), int(m.group(2)), int(m.group(1)))
+    return None
+
+
+def _age_from_card(a, levels=3):
+    """Age of the job behind a link, from the text around it (climb up to
+    `levels` parents; stop at a long container so another job's time is not
+    picked up by mistake)."""
+    node = a
+    for _ in range(levels):
+        node = node.parent
+        if node is None:
+            break
+        text = txt(node)
+        if len(text) > 800:
+            break
+        age = parse_age_minutes(text)
+        if age is not None:
+            return age
+    return None
+
+
 # NOTE (fixed 2026-12-03): the old plain-requests wuzzuf() is gone — Wuzzuf answers 403
 # to requests/curl, even with curl_cffi. Only the browser version below (wuzzuf_b)
 # gets through, so that is what runs now.
@@ -128,7 +229,8 @@ def linkedin(kw):  # public guest endpoint, no login
         if a:
             yield dict(title=txt(li.select_one(".base-search-card__title")),
                        company=txt(li.select_one(".base-search-card__subtitle")),
-                       url=a["href"].split("?")[0], source="LinkedIn")
+                       url=a["href"].split("?")[0], source="LinkedIn",
+                       age_min=parse_age_minutes(txt(li)))
 
 
 def linkedin_arab(_keywords):
@@ -155,6 +257,7 @@ def linkedin_arab(_keywords):
                 yield dict(title=txt(li.select_one(".base-search-card__title")),
                            company=txt(li.select_one(".base-search-card__subtitle")),
                            url=a["href"].split("?")[0], source=f"LinkedIn ({country} remote)",
+                           age_min=parse_age_minutes(txt(li)),
                            note="⚠️ ريموت في " + country + ". اتأكد إنه مفتوح لشغل من مصر قبل ما تقدم")
         print(f"[info] linkedin gulf remote {country}: {n} results")
 
@@ -163,14 +266,16 @@ linkedin_arab.all_kw = True
 
 
 def tanqeeb(kw):
-    """Tanqeeb answers plain requests fine (200) and its job links are in the HTML,
-    so no browser is needed here — this is the fast replacement for tanqeeb_b."""
+    """Tanqeeb answers plain requests fine (200) from most IPs and its job links
+    are in the HTML — but GitHub's IPs get 403 even with curl_cffi, so on GitHub
+    only the browser version below (tanqeeb_b) runs. This plain one is kept for
+    local testing."""
     s = get("https://egypt.tanqeeb.com/jobs/search?keywords=" + up.quote(kw))
     for a in s.select("a[href*='/jobs-in-egypt/all/jobs/']"):
         if len(txt(a)) > 5:
             yield dict(title=txt(a), company="",
                        url=up.urljoin("https://egypt.tanqeeb.com", a["href"]).split("?")[0],
-                       source="Tanqeeb")
+                       source="Tanqeeb", age_min=_age_from_card(a))
 
 
 # NOTE (fixed 2026-12-03): the old plain-requests bayt() is gone — Bayt answers 403
@@ -232,6 +337,7 @@ def jooble(kw):  # official free API: https://jooble.org/api/about
         kept += 1
         yield dict(note=note, title=re.sub(r"<[^>]+>", "", j.get("title", "")).strip(),
                    company=j.get("company", ""), url=j["link"],
+                   age_min=parse_age_minutes(j.get("updated") or ""),
                    source="Jooble" + (f" ({j['source']})" if j.get("source") else ""))
     print(f"[info] jooble '{kw}': api gave {len(jobs)}, kept {kept}, places e.g. {places}")
 
@@ -283,6 +389,8 @@ def shaghalni_all(keywords, browser=None):
             pg.wait_for_timeout(2500)
             items = [it for d in list(got) for it in (d.get("data") or []) if isinstance(it, dict)]
             print(f"[info] shaghalni '{kw}': {len(items)} jobs from API")
+            if items and i == 0:
+                print(f"[info] shaghalni item keys: {sorted(items[0].keys())}")
             if job_base is None and items:
                 # Find the real job-page address: try the usual patterns, keep the one that
                 # opens a page showing this job's title
@@ -317,8 +425,15 @@ def shaghalni_all(keywords, browser=None):
                 else:
                     link = f"{page_url}#job-{it.get('id')}"
                     note = "🔎 اللينك بيفتح نتايج البحث في شغلني (دور على اسم الوظيفة)"
+                age = None
+                for k in ("created_at", "published_at", "posted_at", "date", "created",
+                          "posted_date", "createdAt", "updated_at", "time_ago", "ago"):
+                    if it.get(k):
+                        age = parse_age_minutes(str(it[k]))
+                        if age is not None:
+                            break
                 yield dict(title=title, company=str(it.get("employer_name") or ""),
-                           url=link, note=note, source="Shaghalni")
+                           url=link, note=note, source="Shaghalni", age_min=age)
 
     from playwright.sync_api import sync_playwright
     if browser is not None:
@@ -448,23 +563,43 @@ def browser_site(name, make_url, link_re=None, selector=None):
                 pg.wait_for_timeout(3000)
                 title = (pg.title() or "").lower()
                 status = resp.status if resp else "?"
-                if (resp and resp.status >= 400) or any(
-                        x in title for x in ("just a moment", "access denied", "attention required", "forbidden")):
+                blocked = (resp and resp.status >= 400) or any(
+                    x in title for x in ("just a moment", "access denied", "attention required", "forbidden"))
+                if blocked and any(x in title for x in ("just a moment", "access denied",
+                                                        "attention required", "forbidden")):
+                    # Cloudflare's JS challenge usually clears in a few seconds in a real
+                    # browser: give it up to ~15s before calling this keyword blocked.
+                    # (The old code gave up after 3s, so Wuzzuf died on the first keyword.)
+                    for _ in range(7):
+                        pg.wait_for_timeout(2000)
+                        title = (pg.title() or "").lower()
+                        if not any(x in title for x in ("just a moment", "access denied",
+                                                       "attention required", "forbidden")):
+                            blocked = False
+                            break
+                if blocked:
                     print(f"[warn] {name}: blocked (status {status}, title '{title[:40]}')")
-                    break
+                    continue  # try the next keyword: blocks are often intermittent (Bayt proved it)
                 host = up.urlparse(url).netloc
                 if selector:
-                    for t, h in pg.eval_on_selector_all(
-                            selector, "els => els.map(e => [e.innerText.trim(), e.href])"):
+                    for t, h, card in pg.eval_on_selector_all(
+                            selector, "els => els.map(e => [e.innerText.trim(), e.href, "
+                            "(e.parentElement && e.parentElement.parentElement ? "
+                            "e.parentElement.parentElement.innerText : '')])"):
                         if len(t) > 5:
                             yield dict(title=t.split("\n")[0].strip(), company="",
-                                       url=h.split("?")[0], source=name)
+                                       url=h.split("?")[0], source=name,
+                                       age_min=parse_age_minutes(card))
                 else:
-                    for t, h in pg.eval_on_selector_all("a", "els => els.map(x => [x.innerText.trim(), x.href])"):
+                    for t, h, card in pg.eval_on_selector_all(
+                            "a", "els => els.map(x => [x.innerText.trim(), x.href, "
+                            "(x.parentElement && x.parentElement.parentElement ? "
+                            "x.parentElement.parentElement.innerText : '')])"):
                         if len(t) > 8 and up.urlparse(h).netloc == host and (link_re is None or re.search(link_re, h)):
                             parts = [x.strip() for x in t.split("\n") if x.strip()]
                             yield dict(title=parts[0], company=parts[1] if len(parts) > 1 else "",
-                                       url=h.split("?")[0], source=name)
+                                       url=h.split("?")[0], source=name,
+                                       age_min=parse_age_minutes(card))
         finally:
             if ctx is not None:
                 try:
@@ -494,6 +629,11 @@ wuzzuf_b = browser_site("Wuzzuf", _wuzzuf_url, r"/jobs/p/")
 bayt_b = browser_site("Bayt",
                       lambda kw: "https://www.bayt.com/en/egypt/jobs/" + re.sub(r"\s+", "-", kw.strip().lower()) + "-jobs/",
                       selector="li[data-js-job] h2 a")
+# Tanqeeb: plain requests get 403 from GitHub's IPs even with curl_cffi, so it
+# runs in the shared browser too (job links are the /jobs-in-egypt/all/jobs/ ones).
+tanqeeb_b = browser_site("Tanqeeb",
+                         lambda kw: "https://egypt.tanqeeb.com/jobs/search?keywords=" + up.quote(kw),
+                         selector="a[href*='/jobs-in-egypt/all/jobs/']")
 
 
 def _fa(slug):
@@ -544,7 +684,7 @@ def forasna(keywords):
             kept += 1
             yield dict(title=title, company="", note="" if trusted else "🏠 من صفحة العمل من المنزل",
                        url=up.urljoin("https://forasna.com", a["href"]).split("?")[0],
-                       source="Forasna", trusted=trusted)
+                       source="Forasna", trusted=trusted, age_min=_age_from_card(a))
         print(f"[info] forasna {up.unquote(url)[-38:]}: {len(found)} links, kept {kept}")
 
 
@@ -564,13 +704,13 @@ def generic(name, url_tpl, link_re, base):
 # ⚠️ generic ones are best-effort: verify the URL pattern on each site
 # Fast sources (plain HTTP) — main() runs these in parallel.
 SOURCES = [
-    linkedin, linkedin_arab, jooble, forasna, tanqeeb,
+    linkedin, linkedin_arab, jooble, forasna,
 ]
 
 # Browser sources — main() runs these one after another on ONE shared Chromium
 # (get_browser), instead of launching a browser per source.
 BROWSER_SOURCES = [
-    wuzzuf_b, bayt_b, shaghalni_all, jobzella_all,
+    wuzzuf_b, bayt_b, tanqeeb_b, shaghalni_all, jobzella_all,
 ]
 
 
@@ -784,9 +924,16 @@ def main():
     KEYWORDS, RELEVANT, EXCLUDE = st["keywords"], st["relevant"], st["exclude"]
 
     cands, batch = [], set()
+    dropped = {"age": 0}
 
     def consider(j):
-        """Keep a job only if it is new, not excluded, and relevant to your keywords."""
+        """Keep a job only if it is new, not excluded, relevant to your keywords,
+        and posted within the last 30 minutes (user rule). An unknown age cannot
+        prove freshness, so it is dropped too."""
+        age = j.get("age_min")
+        if age is None or age > 30:
+            dropped["age"] += 1
+            return
         low = j["title"].lower()
         key2 = same_job_key(j)
         if (j["url"] in seen or j["url"] in batch
@@ -835,7 +982,13 @@ def main():
                 print("[warn] time budget reached, skipping", getattr(src, "__name__", "src"))
                 continue
             if browser is None:
-                browser = get_browser()
+                try:
+                    browser = get_browser()
+                except Exception as e:
+                    # Browser broken/missing must not kill the run: the fast
+                    # sources already collected jobs, and those still go out.
+                    print(f"[warn] browser unavailable, skipping browser sources: {e}")
+                    break
             try:
                 for j in _iter_source(src, KEYWORDS, browser=browser):
                     consider(j)
@@ -862,7 +1015,8 @@ def main():
     from collections import Counter
     per = Counter(j["source"].split(" ")[0] for j in done)
     left = len(cands) - len(done)
-    print(f"{len(done)} {'baseline' if first_run else 'sent'}, {left} waiting for next run, by source: {dict(per)}")
+    print(f"{len(done)} {'baseline' if first_run else 'sent'}, {left} waiting for next run, "
+          f"{dropped['age']} dropped as older than 30 min or age unknown, by source: {dict(per)}")
     state["seen"] = seen_list[-MAX_SEEN:]
     SEEN_FILE.write_text(json.dumps(state, ensure_ascii=False))
 
