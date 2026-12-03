@@ -380,6 +380,7 @@ def shaghalni_all(keywords, browser=None):
     def _run(pg):
         pg.on("response", on_resp)
         job_base = "وظائف"  # confirmed by testing: job pages are shaghalni.com/وظائف/<slug>
+        keys_logged = False
         for i, kw in enumerate(kws):
             got.clear()
             q = up.quote(kw)
@@ -389,7 +390,8 @@ def shaghalni_all(keywords, browser=None):
             pg.wait_for_timeout(2500)
             items = [it for d in list(got) for it in (d.get("data") or []) if isinstance(it, dict)]
             print(f"[info] shaghalni '{kw}': {len(items)} jobs from API")
-            if items and i == 0:
+            if items and not keys_logged:
+                keys_logged = True
                 print(f"[info] shaghalni item keys: {sorted(items[0].keys())}")
             if job_base is None and items:
                 # Find the real job-page address: try the usual patterns, keep the one that
