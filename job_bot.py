@@ -1034,12 +1034,19 @@ def main():
         goes out, however old; age is only counted so lateness stays visible."""
         low = j["title"].lower()
         key2 = same_job_key(j)
+        dbg = str(j.get("source", "")).startswith("Jooble")
         if (j["url"] in seen or j["url"] in batch
                 or (key2 and (key2 in seen or key2 in batch))):
+            if dbg:
+                print(f"[dbg] jooble drop seen: {j['title']} | {j.get('company','')} | {j['url']}")
             return
         if is_excluded(low):
+            if dbg:
+                print(f"[dbg] jooble drop excluded: {j['title']} | {j.get('company','')}")
             return
         if not j.get("trusted") and not is_relevant(low):
+            if dbg:
+                print(f"[dbg] jooble drop irrelevant: {j['title']} | {j.get('company','')}")
             return  # title unrelated to your keywords
         if (j.get("age_min") or 0) > 30:
             late["n"] += 1
