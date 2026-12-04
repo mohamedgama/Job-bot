@@ -359,20 +359,33 @@ wuzzuf_api.all_kw = True
 # to requests/curl. Only the browser version below (bayt_b) gets through.
 
 
-def jooble(kw):  # official free API: https://jooble.org/api/about
+def jooble(keywords):  # official free API: https://jooble.org/api/about
+    """Jooble's free plan is 100 requests/day per key (resets midnight UTC;
+    429 = daily limit exceeded). The old code made ~60 calls PER RUN (one per
+    keyword x Egypt + remote + 6 Arab countries) and burned the whole daily
+    quota in the first two runs — that is why every later run 429'd. Now: at
+    most ONE call per run, only in runs starting at :00/:20/:40 (72/day max),
+    one rotating keyword, Egypt only. Jooble is an aggregator (its jobs come
+    from other boards, already delayed), so a ~5-hour cycle per keyword is
+    fine; the fast sources cover the rest. The Egypt query already returns
+    remote-in-Egypt jobs; Gulf remote is covered by LinkedIn."""
     key = os.environ.get("JOOBLE_API_KEY")
-    if not key or kw not in KEYWORDS[:24]:
+    if not key:
         return
-    queries = [{"keywords": kw, "location": "Egypt"}]
-    if kw in _ascii_kw():
-        queries.append({"keywords": kw + " remote"})  # no location: remote jobs from anywhere
-    if kw in _arab_kw():  # remote jobs in Arab countries that you could do from Egypt
-        queries += [{"keywords": kw + " remote", "location": c} for c in ARAB_COUNTRIES]
-    jobs = []
-    for q in queries:
-        r = requests.post(f"https://jooble.org/api/{key}", json=q, timeout=25)
+    now = datetime.now()
+    if now.minute % 20 != 0:
+        return  # not a Jooble slot this run
+    kw = keywords[(now.hour * 3 + now.minute // 20) % len(keywords)]
+    try:
+        r = requests.post(f"https://jooble.org/api/{key}",
+                          json={"keywords": kw, "location": "Egypt"}, timeout=25)
         r.raise_for_status()
-        jobs += r.json().get("jobs", [])
+    except requests.exceptions.HTTPError as e:
+        if e.response is not None and e.response.status_code == 429:
+            print("[warn] jooble: daily limit hit (429) — skipping until midnight UTC")
+            return
+        raise
+    jobs = r.json().get("jobs", [])
     kept = 0
     places = []
     for j in jobs:
@@ -417,6 +430,9 @@ def jooble(kw):  # official free API: https://jooble.org/api/about
                    age_min=parse_age_minutes(j.get("updated") or ""),
                    source="Jooble" + (f" ({j['source']})" if j.get("source") else ""))
     print(f"[info] jooble '{kw}': api gave {len(jobs)}, kept {kept}, places e.g. {places}")
+
+
+jooble.all_kw = True
 
 
 def _diag(name, pg, anchors, hide=()):
@@ -1033,6 +1049,24 @@ def main():
     # they ran one after another, so one slow/blocked site (e.g. LinkedIn 429
     # retries) held up everything behind it and TIME_BUDGET skipped the rest.
     from concurrent.futures import ThreadPoolExecutor, as_completed
+
+    # Tanqeeb queue: Tanqeeb is blocked from GitHub's IPs (403 plain and
+    # browser, no public API), so a small script on the assistant's VM fetches
+    # it there and pushes new jobs into tanqeeb_queue.json in the repo; this
+    # run sends them (via consider, so dedup + relevance still apply) and
+    # clears the queue. The workflow commits tanqeeb_queue.json back with seen.json.
+    qfile = Path("tanqeeb_queue.json")
+    if qfile.exists():
+        try:
+            queued = json.loads(qfile.read_text())
+        except Exception:
+            queued = []
+        if isinstance(queued, list) and queued:
+            print(f"[info] tanqeeb queue: {len(queued)} jobs from the VM fetcher")
+            for j in queued:
+                if isinstance(j, dict) and j.get("url") and j.get("title"):
+                    consider(j)
+            qfile.write_text("[]")
 
     def collect(src):
         out = []
