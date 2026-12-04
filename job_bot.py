@@ -364,18 +364,21 @@ def jooble(keywords):  # official free API: https://jooble.org/api/about
     429 = daily limit exceeded). The old code made ~60 calls PER RUN (one per
     keyword x Egypt + remote + 6 Arab countries) and burned the whole daily
     quota in the first two runs — that is why every later run 429'd. Now: at
-    most ONE call per run, only in runs starting at :00/:20/:40 (72/day max),
-    one rotating keyword, Egypt only. Jooble is an aggregator (its jobs come
-    from other boards, already delayed), so a ~5-hour cycle per keyword is
-    fine; the fast sources cover the rest. The Egypt query already returns
-    remote-in-Egypt jobs; Gulf remote is covered by LinkedIn."""
+    most ONE call per run, only in the first run of each hour (minute < 20,
+    ~24/day max), one rotating keyword, Egypt only. Jooble is an aggregator
+    (its jobs come from other boards, already delayed), so a ~16-hour cycle
+    per keyword is fine; the fast sources cover the rest. The Egypt query
+    already returns remote-in-Egypt jobs; Gulf remote is covered by LinkedIn.
+    (The old :00/:20/:40 slot gate was retired 2026-12-04: with the bot on a
+    20-minute cadence, run start minutes cycle ~12/33/52 and never hit a
+    slot, so Jooble got 0 calls/day.)"""
     key = os.environ.get("JOOBLE_API_KEY")
     if not key:
         return
     now = datetime.now()
-    if now.minute % 20 != 0:
-        return  # not a Jooble slot this run
-    kw = keywords[(now.hour * 3 + now.minute // 20) % len(keywords)]
+    if now.minute >= 20:
+        return  # not a Jooble slot this run (once per hour only)
+    kw = keywords[now.hour % len(keywords)]
     try:
         r = requests.post(f"https://jooble.org/api/{key}",
                           json={"keywords": kw, "location": "Egypt"}, timeout=25)
