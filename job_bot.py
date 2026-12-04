@@ -364,21 +364,22 @@ def jooble(keywords):  # official free API: https://jooble.org/api/about
     429 = daily limit exceeded). The old code made ~60 calls PER RUN (one per
     keyword x Egypt + remote + 6 Arab countries) and burned the whole daily
     quota in the first two runs — that is why every later run 429'd. Now: at
-    most ONE call per run, only in the first run of each hour (minute < 20,
-    ~24/day max), one rotating keyword, Egypt only. Jooble is an aggregator
-    (its jobs come from other boards, already delayed), so a ~16-hour cycle
-    per keyword is fine; the fast sources cover the rest. The Egypt query
-    already returns remote-in-Egypt jobs; Gulf remote is covered by LinkedIn.
-    (The old :00/:20/:40 slot gate was retired 2026-12-04: with the bot on a
-    20-minute cadence, run start minutes cycle ~12/33/52 and never hit a
-    slot, so Jooble got 0 calls/day.)"""
+    most ONE call per run, one rotating keyword, Egypt only. No time gate:
+    with the bot on a 20-minute cadence there are at most ~72 runs/day, so
+    one call per run stays under the 100/day limit. (An earlier minute<20
+    gate was retired 2026-12-04: the bot's fast phase starts 8-19 min after
+    the run starts because the runner setup is slow, so the gate fired only
+    when setup happened to be fast — run #47249749768 missed it entirely
+    after a 19-min setup. If the cadence ever drops below ~15 min, re-add a
+    gate or a daily counter.) Jooble is an aggregator (its jobs come from
+    other boards, already delayed), so a ~10-hour cycle per keyword is fine;
+    the fast sources cover the rest. The Egypt query already returns
+    remote-in-Egypt jobs; Gulf remote is covered by LinkedIn."""
     key = os.environ.get("JOOBLE_API_KEY")
     if not key:
         return
     now = datetime.now()
-    if now.minute >= 20:
-        return  # not a Jooble slot this run (once per hour only)
-    kw = keywords[now.hour % len(keywords)]
+    kw = keywords[(now.hour * 3 + now.minute // 20) % len(keywords)]
     try:
         r = requests.post(f"https://jooble.org/api/{key}",
                           json={"keywords": kw, "location": "Egypt"}, timeout=25)
