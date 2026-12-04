@@ -60,7 +60,7 @@ RESTRICTED = ["united states", "u.s.", " usa", "us only", "us-based", "must resi
               "local presence", "must be local", "hybrid", "on-site", "onsite", "on site", "in-office",
               "nationals only", "saudi nationals", "emirati nationals", "gcc nationals", "iqama", "saudization"]
 # Skip ads whose title asks for strong English (edit freely)
-EXCLUDE = ["fluent english", "excellent english", "german", "french", "c1", "c2"]
+EXCLUDE = ["fluent english", "excellent english", "german", "french", "b2", "c1", "c2"]
 
 TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN", "")
 CHAT = os.environ.get("TELEGRAM_CHAT_ID", "")
@@ -431,6 +431,7 @@ def jooble(keywords):  # official free API: https://jooble.org/api/about
         kept += 1
         yield dict(note=note, title=re.sub(r"<[^>]+>", "", j.get("title", "")).strip(),
                    company=j.get("company", ""), url=j["link"],
+                   snippet=re.sub(r"<[^>]+>", "", j.get("snippet", "")).strip(),
                    age_min=parse_age_minutes(j.get("updated") or ""),
                    source="Jooble" + (f" ({j['source']})" if j.get("source") else ""))
     print(f"[info] jooble '{kw}': api gave {len(jobs)}, kept {kept}, places e.g. {places}")
@@ -1041,7 +1042,7 @@ def main():
             if dbg:
                 print(f"[dbg] jooble drop seen: {j['title']} | {j.get('company','')} | {j['url']}")
             return
-        if is_excluded(low):
+        if is_excluded(low) or (j.get("snippet") and is_excluded(j["snippet"].lower())):
             if dbg:
                 print(f"[dbg] jooble drop excluded: {j['title']} | {j.get('company','')}")
             return
