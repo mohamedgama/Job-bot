@@ -367,7 +367,11 @@ def jooble(keywords):  # official free API: https://jooble.org/api/about
     most ONE call per run, one rotating keyword, Cairo only. (Changed
     2026-12-06: location "Egypt" returned US jobs mislabeled as Egypt — e.g.
     Walmart/FedEx/Hilton — while his Jooble email alerts use Cairo/40 km and
-    return real jobs, so the API query now matches the alerts.) No time gate:
+    return real jobs, so the API query now matches the alerts. Later the same
+    day: bare "Cairo" was read by Jooble as Cairo, GA (Georgia, USA) — places
+    e.g. ['cairo, ga'], U.S. Navy/TSA jobs — and the CAIRO substring filter
+    accepted "cairo, ga" too, so the query is now "Cairo, Egypt" and the
+    filter drops Georgia locations.) No time gate:
     with the bot on a 20-minute cadence there are at most ~72 runs/day, so
     one call per run stays under the 100/day limit. (An earlier minute<20
     gate was retired 2026-12-04: the bot's fast phase starts 8-19 min after
@@ -385,7 +389,7 @@ def jooble(keywords):  # official free API: https://jooble.org/api/about
     kw = keywords[(now.hour * 3 + now.minute // 20) % len(keywords)]
     try:
         r = requests.post(f"https://jooble.org/api/{key}",
-                          json={"keywords": kw, "location": "Cairo"}, timeout=25)
+                          json={"keywords": kw, "location": "Cairo, Egypt"}, timeout=25)
         r.raise_for_status()
     except requests.exceptions.HTTPError as e:
         if e.response is not None and e.response.status_code == 429:
@@ -397,6 +401,8 @@ def jooble(keywords):  # official free API: https://jooble.org/api/about
     places = []
     for j in jobs:
         loc = (j.get("location") or "").lower()
+        if "georgia" in loc or ", ga" in loc:
+            continue  # "Cairo, GA" = Cairo, Georgia (USA), not Cairo, Egypt
         if loc not in places and len(places) < 6:
             places.append(loc)
         ttl = j.get("title", "").lower()
