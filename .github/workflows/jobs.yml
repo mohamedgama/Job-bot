@@ -22,4 +22,6 @@ jobs:
           JOOBLE_API_KEY: ${{ secrets.JOOBLE_API_KEY }}
       - run: |
           git config user.name "job-bot"; git config user.email "bot@users.noreply.github.com"
-          git add seen.json tanqeeb_queue.json; git diff --cached --quiet || (git commit -m "update seen" && git push)
+          git add seen.json tanqeeb_queue.json; git diff --cached --quiet || git commit -m "update seen"
+          git pull --rebase origin main || (git rebase --abort; git checkout origin/main -- tanqeeb_queue.json; git add tanqeeb_queue.json; git commit --amend --no-edit; git pull --rebase origin main)
+          git push
