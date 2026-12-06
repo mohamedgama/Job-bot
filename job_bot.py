@@ -364,7 +364,10 @@ def jooble(keywords):  # official free API: https://jooble.org/api/about
     429 = daily limit exceeded). The old code made ~60 calls PER RUN (one per
     keyword x Egypt + remote + 6 Arab countries) and burned the whole daily
     quota in the first two runs — that is why every later run 429'd. Now: at
-    most ONE call per run, one rotating keyword, Egypt only. No time gate:
+    most ONE call per run, one rotating keyword, Cairo only. (Changed
+    2026-12-06: location "Egypt" returned US jobs mislabeled as Egypt — e.g.
+    Walmart/FedEx/Hilton — while his Jooble email alerts use Cairo/40 km and
+    return real jobs, so the API query now matches the alerts.) No time gate:
     with the bot on a 20-minute cadence there are at most ~72 runs/day, so
     one call per run stays under the 100/day limit. (An earlier minute<20
     gate was retired 2026-12-04: the bot's fast phase starts 8-19 min after
@@ -373,8 +376,8 @@ def jooble(keywords):  # official free API: https://jooble.org/api/about
     after a 19-min setup. If the cadence ever drops below ~15 min, re-add a
     gate or a daily counter.) Jooble is an aggregator (its jobs come from
     other boards, already delayed), so a ~10-hour cycle per keyword is fine;
-    the fast sources cover the rest. The Egypt query already returns
-    remote-in-Egypt jobs; Gulf remote is covered by LinkedIn."""
+    the fast sources cover the rest. The Cairo query returns Cairo jobs;
+    Gulf remote is covered by LinkedIn."""
     key = os.environ.get("JOOBLE_API_KEY")
     if not key:
         return
@@ -382,7 +385,7 @@ def jooble(keywords):  # official free API: https://jooble.org/api/about
     kw = keywords[(now.hour * 3 + now.minute // 20) % len(keywords)]
     try:
         r = requests.post(f"https://jooble.org/api/{key}",
-                          json={"keywords": kw, "location": "Egypt"}, timeout=25)
+                          json={"keywords": kw, "location": "Cairo"}, timeout=25)
         r.raise_for_status()
     except requests.exceptions.HTTPError as e:
         if e.response is not None and e.response.status_code == 429:
@@ -829,9 +832,11 @@ PRESET_BATCHES = {
 }
 
 START = time.time()
-DEFAULTS_VERSION = 2
-NEW_DEFAULTS = {  # added in version 2
-    "keywords": ["medical claims specialist", "medical approval specialist", "medical scribe",
+DEFAULTS_VERSION = 3
+NEW_DEFAULTS = {  # added in version 2; "online chat operator" added in version 3
+    # (2026-12-06: his Jooble email-alert keyword — was missing from KEYWORDS entirely)
+    "keywords": ["online chat operator",
+                 "medical claims specialist", "medical approval specialist", "medical scribe",
                  "medical account call center", "home care specialist", "medical case management"],
     "relevant": ["medical claims", "medical approval", "medical scribe", "medical account",
                  "home care", "medical case", "case management"],
