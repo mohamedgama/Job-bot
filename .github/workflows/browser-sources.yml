@@ -1,0 +1,30 @@
+name: browser-sources
+# FREE real browser for the job bot: runs ONLY the browser sources
+# (Shaghalni, Bayt, Indeed, Glassdoor) in queue-only mode and collects
+# passing candidates into browser_queue.json. It NEVER sends to Telegram
+# (no Telegram/Jooble secrets are passed) — the VM run drains the queue
+# and sends. Triggered only by the job-bot-browser-dispatch cron
+# (workflow_dispatch); no schedule trigger here.
+on:
+  workflow_dispatch:
+permissions:
+  contents: write
+concurrency: browser-sources
+jobs:
+  run:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: { python-version: "3.12" }
+      - run: pip install -r requirements.txt
+      - run: playwright install --with-deps chromium
+      - run: python job_bot.py
+        env:
+          JOBBOT_QUEUE_ONLY: "1"
+          JOBBOT_QUEUE_FILE: browser_queue.json
+      - run: |
+          git config user.name "job-bot"; git config user.email "bot@users.noreply.github.com"
+          git add browser_queue.json; git diff --cached --quiet || git commit -m "update browser queue"
+          git pull --rebase origin main || (git rebase --abort; git checkout origin/main -- browser_queue.json; git add browser_queue.json; git commit --amend --no-edit; git pull --rebase origin main)
+          git push

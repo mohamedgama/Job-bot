@@ -1011,6 +1011,31 @@ bayt_b = browser_site("Bayt",
 tanqeeb_b = browser_site("Tanqeeb",
                          lambda kw: "https://egypt.tanqeeb.com/jobs/search?keywords=" + up.quote(kw),
                          selector="a[href*='/jobs-in-egypt/all/jobs/']")
+# Indeed (Egypt): plain requests get Cloudflare 403, so it runs in the shared
+# browser. Job title links carry data-jk; location is Cairo, newest first.
+indeed_b = browser_site("Indeed",
+                        lambda kw: "https://eg.indeed.com/jobs?q=" + up.quote(kw)
+                        + "&l=Cairo&sort=date",
+                        selector="a[data-jk]")
+# Glassdoor (Cairo): plain requests get Cloudflare 403, so it runs in the
+# shared browser. Search URL is the site's own SEO form:
+# /Job/cairo-<slug>-jobs-SRCH_IL.0,5_IC3438985_KO6,<6+len(slug)>.htm
+# (IC3438985 = Cairo; verified against real Glassdoor result URLs).
+# Arabic keywords map to their English equivalents — Glassdoor has no
+# Arabic search pages. Job links are /job-listing/... pages.
+_GD_KW = {"call center": "call-center", "live chat": "live-chat",
+          "customer service": "customer-service",
+          "customer support": "customer-support",
+          "كول سنتر": "call-center", "خدمة عملاء": "customer-service"}
+
+
+def _glassdoor_url(kw):
+    slug = _GD_KW.get(kw.strip().lower(), re.sub(r"\s+", "-", kw.strip().lower()))
+    return ("https://www.glassdoor.com/Job/cairo-" + slug + "-jobs-SRCH_IL.0,5_IC3438985"
+            f"_KO6,{6 + len(slug)}.htm")
+
+
+glassdoor_b = browser_site("Glassdoor", _glassdoor_url, link_re=r"/job-listing/")
 
 
 def _fa(slug):
@@ -1138,6 +1163,15 @@ SOURCES = [
 # the VM fetcher queue is the only Tanqeeb path now.
 BROWSER_SOURCES = [
     shaghalni_all, bayt_b, jobzella_all,
+]
+
+# Queue-only sources for the GitHub browser run (JOBBOT_QUEUE_ONLY=1):
+# the browser sources that need a real browser, PLUS Indeed + Glassdoor
+# (both Cloudflare-blocked on plain requests). jobzella_all is OUT of scope
+# (user decision) and stays out. The GitHub run only COLLECTS into
+# browser_queue.json; the VM run drains it and sends (see queue_only_main).
+BROWSER_QUEUE_SOURCES = [
+    shaghalni_all, bayt_b, indeed_b, glassdoor_b,
 ]
 
 
@@ -1607,6 +1641,98 @@ def handle_commands(state):
                 send(reply)
 
 
+def queue_only_main():
+    """Queue-only mode (JOBBOT_QUEUE_ONLY=1, GitHub Actions browser run):
+    run ONLY the browser sources and append passing candidates to
+    browser_queue.json. Reuses the same filters as consider() (exclusion,
+    BPO blocklist, relevance, seen/dedup incl. applied jobs) so the VM
+    drain only has to re-check them. Skips handle_commands, Phase 1 fast
+    sources, the body check (the VM does it on drain) and notify/send
+    entirely; never writes seen.json and never touches Telegram. Exits 0
+    with a summary line even if a source is blocked — a blocked source
+    just queues nothing this run."""
+    global KEYWORDS, RELEVANT, EXCLUDE
+    qfile = Path(os.environ.get("JOBBOT_QUEUE_FILE", "browser_queue.json"))
+    seen, applied_urls, applied_keys = set(), set(), set()
+    try:
+        raw = json.loads(Path("seen.json").read_text())
+        st0 = raw if isinstance(raw, dict) else {"seen": raw}
+        seen = set(st0.get("seen", []))
+        st = st0.get("settings", {}) or {}
+        if st.get("keywords"):
+            KEYWORDS = st["keywords"]
+        if st.get("relevant"):
+            RELEVANT = st["relevant"]
+        if st.get("exclude") is not None:
+            EXCLUDE = st["exclude"]
+        blocked = st.get("blocked_companies")
+        if blocked is None:
+            blocked = list(DEFAULT_BLOCKED_COMPANIES)
+        applied_urls = {a.get("url") for a in st0.get("applied", []) if a.get("url")}
+        applied_keys = {a.get("key") for a in st0.get("applied", []) if a.get("key")}
+    except Exception:
+        blocked = list(DEFAULT_BLOCKED_COMPANIES)
+    existing = []
+    if qfile.exists():
+        try:
+            existing = json.loads(qfile.read_text())
+            if not isinstance(existing, list):
+                existing = []
+        except Exception:
+            existing = []
+    have_urls = {j.get("url") for j in existing if isinstance(j, dict)}
+    batch, new_jobs, per_source = set(), [], {}
+    try:
+        browser = get_browser()
+    except Exception as e:
+        print(f"[warn] browser unavailable, queue-only run collects nothing: {e}")
+        browser = None
+    try:
+        if browser is not None:
+            for src in BROWSER_QUEUE_SOURCES:
+                name = getattr(src, "__name__", "src")
+                n_raw = n_kept = 0
+                try:
+                    for j in _iter_source(src, KEYWORDS, browser=browser):
+                        n_raw += 1
+                        if not j.get("url") or not j.get("title"):
+                            continue
+                        if j["url"] in have_urls or j["url"] in batch:
+                            continue
+                        if is_blocked_company(j.get("company") or "", blocked):
+                            continue
+                        k1, k2 = same_job_key(j), _dedup_key_v2(j)
+                        if (j["url"] in seen or j["url"] in applied_urls
+                                or (k1 and (k1 in seen or k1 in applied_keys))
+                                or (k2 and (k2 in seen or k2 in applied_keys))):
+                            continue
+                        low = j["title"].lower()
+                        if is_excluded(low) or (j.get("snippet")
+                                                and is_excluded(j["snippet"].lower())):
+                            continue
+                        if not j.get("trusted") and not is_relevant(low):
+                            continue
+                        batch.add(j["url"])
+                        if k1:
+                            batch.add(k1)
+                        if k2:
+                            batch.add(k2)
+                        new_jobs.append({k: j[k] for k in
+                                         ("title", "company", "url", "source", "location",
+                                          "age_min", "note", "salary") if j.get(k) is not None})
+                        n_kept += 1
+                except Exception as e:
+                    print(f"[warn] {name}: {e}")
+                per_source[name] = (n_raw, n_kept)
+                print(f"[info] queue-only {name}: {n_raw} raw, {n_kept} new queued")
+    finally:
+        close_browser()
+    merged = existing + new_jobs
+    qfile.write_text(json.dumps(merged, ensure_ascii=False))
+    print(f"queue-only done: {len(new_jobs)} new, {len(merged)} total in {qfile}, "
+          f"by source: {per_source}")
+
+
 def main():
     global KEYWORDS, RELEVANT, EXCLUDE
     try:
@@ -1743,6 +1869,26 @@ def main():
                     queued_jobs.append(j)
                     consider(j)
 
+    # Browser queue: same semantics as the Tanqeeb queue above. The GitHub
+    # browser run (browser-sources.yml, queue-only mode) collects browser
+    # sources into browser_queue.json; this run sends them (via consider,
+    # so dedup + relevance still apply) and keeps only the undelivered
+    # ones. Missing/stale file = no browser jobs this run, never a failure
+    # (a GitHub outage pauses ONLY the browser sources).
+    bqfile = Path("browser_queue.json")
+    browser_queued_jobs = []
+    if bqfile.exists():
+        try:
+            bqueued = json.loads(bqfile.read_text())
+        except Exception:
+            bqueued = []
+        if isinstance(bqueued, list) and bqueued:
+            print(f"[info] browser queue: {len(bqueued)} jobs from the GitHub browser run")
+            for j in bqueued:
+                if isinstance(j, dict) and j.get("url") and j.get("title"):
+                    browser_queued_jobs.append(j)
+                    consider(j)
+
     def collect(src):
         out = []
         try:
@@ -1844,6 +1990,13 @@ def main():
         qfile.write_text(json.dumps(remaining, ensure_ascii=False))
         if remaining:
             print(f"[info] tanqeeb queue: {len(remaining)} jobs kept for next run (not delivered)")
+    if browser_queued_jobs:  # same rule as the Tanqeeb queue above
+        sent_urls = {j["url"] for j in done}
+        remaining_b = [j for j in browser_queued_jobs
+                       if j.get("url") in batch and j.get("url") not in sent_urls]
+        bqfile.write_text(json.dumps(remaining_b, ensure_ascii=False))
+        if remaining_b:
+            print(f"[info] browser queue: {len(remaining_b)} jobs kept for next run (not delivered)")
     from collections import Counter
     per = Counter(j["source"].split(" ")[0] for j in done)
     left = len(cands) - len(done)
@@ -1854,4 +2007,7 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    if os.environ.get("JOBBOT_QUEUE_ONLY"):
+        queue_only_main()
+    else:
+        main()
