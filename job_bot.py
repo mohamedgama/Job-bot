@@ -480,9 +480,7 @@ def _jooble_post(payload):
         import urllib.request
         import urllib.error
         sys.path.insert(0, "/opt/muse/skills/custom-connector-setup/bin")
-        from dynamic_credentials import (dynamic_credential_entry,
-                                         add_surrogate_to_request,
-                                         read_json_response)
+        from dynamic_credentials import dynamic_credential_entry, read_json_response
 
         class _NoRedirect(urllib.request.HTTPRedirectHandler):
             def redirect_request(self, *args):
@@ -492,7 +490,11 @@ def _jooble_post(payload):
         req = urllib.request.Request(f"https://jooble.org/api/{surr}",
                                      data=json.dumps(payload).encode(), method="POST")
         req.add_header("Content-Type", "application/json")
-        add_surrogate_to_request(req, "custom.jooble", allowed_hosts=["jooble.org"])
+        # NOTE: do NOT call add_surrogate_to_request here — the Jooble key
+        # uses url_path_segment placement, which must be applied in the URL
+        # before Request creation (the egress proxy swaps the surrogate for
+        # the real key). Calling it raises DynamicCredentialError, which the
+        # handler below then misreports as "no API key".
         with urllib.request.build_opener(_NoRedirect()).open(req, timeout=25) as resp:
             return read_json_response(resp)
     except urllib.error.HTTPError as e:
@@ -500,8 +502,8 @@ def _jooble_post(payload):
             print("[warn] jooble: daily limit hit (429) — skipping until midnight UTC")
             return None
         raise
-    except Exception:
-        print("[warn] jooble: no API key — set JOOBLE_API_KEY or register the "
+    except Exception as e:
+        print(f"[warn] jooble: {type(e).__name__} — set JOOBLE_API_KEY or register the "
               "custom.jooble connector (one-time secure setup)")
         return None
 
