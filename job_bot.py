@@ -62,6 +62,19 @@ RESTRICTED = ["united states", "u.s.", " usa", "us only", "us-based", "must resi
 # Skip ads whose title asks for strong English (edit freely)
 EXCLUDE = ["fluent english", "excellent english", "german", "french", "b2", "c1", "c2"]
 
+# --- BPO company blocklist (user, 2026-12-08): never send jobs from these
+# companies, from ANY source. Matching is on the company field, normalized
+# (lowercase, collapsed spaces). A blocked name matches as a whole phrase,
+# or by its FIRST word as a whole word — so "Raya Contact Center" also
+# blocks a plain "Raya", and "Etisal International" blocks "Etisal".
+# TRAP: "etisal" is a WHOLE word only: "Etisalat" (the telecom — Etisalat
+# CX Solutions jobs are legit and already in seen.json) must NOT match.
+# Single-word names are whole-word only for the same reason ("raya" must
+# not match e.g. "Alrayan").
+DEFAULT_BLOCKED_COMPANIES = ["Raya Contact Center", "Xceed", "Teleperformance",
+                             "Concentrix", "Sutherland", "Majorel", "Webhelp",
+                             "Etisal International", "Wasla"]
+
 TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN", "")
 CHAT = os.environ.get("TELEGRAM_CHAT_ID", "")
 # VM runs have no env token: the bot token lives in Muse's registered
@@ -291,8 +304,9 @@ def _arab_kw():
 
 
 def _ascii_kw():
-    """English keywords (max 12) for sites that are strict about request volume."""
-    return [k for k in KEYWORDS if k.isascii()][:12]
+    """English keywords (max 20) for sites that are strict about request volume.
+    LinkedIn only asks ~8 of these per run now (rotation, see _li_rotate)."""
+    return [k for k in KEYWORDS if k.isascii()][:20]
 
 
 
@@ -346,6 +360,7 @@ def linkedin(kw):  # public guest endpoint, no login
             yield dict(title=txt(li.select_one(".base-search-card__title")),
                        company=txt(li.select_one(".base-search-card__subtitle")),
                        url=a["href"].split("?")[0], source="LinkedIn",
+                       location=txt(li.select_one(".job-search-card__location")),
                        age_min=parse_age_minutes(txt(li)))
 
 
@@ -355,7 +370,10 @@ def linkedin_arab(_keywords):
     if not terms:
         return
     query = " OR ".join(f'"{t}"' for t in terms)
-    for country in ARAB_COUNTRIES[:4]:  # 4 requests only, LinkedIn answers 429 to many requests
+    # Rotate 2 of the 4 Gulf countries per run (slot changes every 15 min):
+    # each country is covered every other run instead of all 4 every run.
+    _slot = (datetime.now().hour * 4 + datetime.now().minute // 15) % 2
+    for country in ARAB_COUNTRIES[:4][_slot * 2:(_slot + 1) * 2]:
         if _li_throttled():
             break
         time.sleep(random.uniform(1, 2.5))
@@ -377,12 +395,48 @@ def linkedin_arab(_keywords):
                 yield dict(title=txt(li.select_one(".base-search-card__title")),
                            company=txt(li.select_one(".base-search-card__subtitle")),
                            url=a["href"].split("?")[0], source=f"LinkedIn ({country} remote)",
+                           location=txt(li.select_one(".job-search-card__location")) or country,
                            age_min=parse_age_minutes(txt(li)),
                            note="⚠️ ريموت في " + country + ". اتأكد إنه مفتوح لشغل من مصر قبل ما تقدم")
         print(f"[info] linkedin gulf remote {country}: {n} results")
 
 
 linkedin_arab.all_kw = True
+
+
+def _tanqeeb_card_info(a):
+    """Company + location from the Tanqeeb search card around a job link.
+    Best-effort: the card top line reads 'On-site - Egypt - Cairo' and a
+    row inside the card reads 'Company Name | Egypt - Cairo'. The company
+    row is NOT an ancestor of the title link, so we climb to the
+    .search-job-card container and search inside it. Returns ("", "")
+    when the card does not carry them."""
+    node, card = a, None
+    for _ in range(7):
+        node = node.parent
+        if node is None:
+            break
+        if "search-job-card" in (node.get("class") or []):
+            card = node
+            break
+    if card is None:
+        return "", ""
+    company, location = "", ""
+    top = card.select_one(".search-job-card-top")
+    if top:
+        for p in [x.strip() for x in top.get_text(" | ", strip=True).split("|")]:
+            if "cairo" in p.lower() or "giza" in p.lower():
+                location = p.split(" - ")[-1].strip()  # 'On-site - Egypt - Cairo' -> 'Cairo'
+                break
+    for el in card.find_all("div"):
+        t = el.get_text(" | ", strip=True)
+        m = re.match(r"^(.+?)\s*\|\s*(Egypt.*|Cairo.*)$", t)
+        if m:
+            cand = m.group(1).strip()
+            if 2 <= len(cand) <= 80 and cand.lower() not in ("full time", "part time"):
+                company = cand
+                break
+    return company, location
 
 
 def tanqeeb(kw):
@@ -393,9 +447,36 @@ def tanqeeb(kw):
     s = get("https://egypt.tanqeeb.com/jobs/search?keywords=" + up.quote(kw))
     for a in s.select("a[href*='/jobs-in-egypt/all/jobs/']"):
         if len(txt(a)) > 5:
-            yield dict(title=txt(a), company="",
+            comp, loc = _tanqeeb_card_info(a)
+            yield dict(title=txt(a), company=comp, location=loc,
                        url=up.urljoin("https://egypt.tanqeeb.com", a["href"]).split("?")[0],
                        source="Tanqeeb", age_min=_age_from_card(a))
+
+
+def _strip_html(h):
+    if not h:
+        return ""
+    return re.sub(r"\s+", " ", BeautifulSoup(h, "html.parser").get_text(" ")).strip()
+
+
+def _wuzzuf_salary(a):
+    """Structured salary from the Wuzzuf feed, e.g. '8000–12000 EGP شهرياً'.
+    '' when the ad hides the salary or gives no numbers (never parsed out
+    of free text)."""
+    sal = a.get("salary") or {}
+    if a.get("hideSalary"):
+        return ""
+    mn, mx = sal.get("min"), sal.get("max")
+    mn = mn if isinstance(mn, (int, float)) and mn > 0 else None
+    mx = mx if isinstance(mx, (int, float)) and mx > 0 else None
+    if not mn and not mx:
+        return ""
+    cur = ((sal.get("currency") or {}).get("code") or "EGP")
+    per = ((sal.get("period") or {}).get("translations") or {}).get("period") or {}
+    per_en = (per.get("en") or "").lower()
+    per_txt = "شهرياً" if "month" in per_en else ("سنوياً" if "year" in per_en else "")
+    amt = f"{mn:,.0f}–{mx:,.0f}" if (mn and mx and mn != mx) else f"{(mn or mx):,.0f}"
+    return (amt + " " + cur + (" " + per_txt if per_txt else "")).strip()
 
 
 def wuzzuf_api(keywords):
@@ -406,7 +487,12 @@ def wuzzuf_api(keywords):
     the site's HTML pages and the POST /api/search/job endpoint are both
     blocked there (403 / 415), but this GET feed answers 200. One request per
     run — keywords are ignored, the feed covers everything new. (Found via the
-    pywuzzuf client, which documents the same endpoints.)"""
+    pywuzzuf client, which documents the same endpoints.)
+    Company: the feed has no company NAME in attributes — only
+    relationships.company.data.id. include=company returns the names in
+    the response's `included` array (verified 2026-12-08). The feed also
+    carries description + requirements (used for the body-text check, no
+    extra fetch) and a structured salary object."""
     def _en(obj):
         """English name from a Wuzzuf object: .name is Arabic by default,
         the English one lives in .translations.name.en."""
@@ -421,11 +507,17 @@ def wuzzuf_api(keywords):
     # Two pages (200 newest jobs): page 1 alone only covers the last few
     # hours, so after any missed run the older jobs would never reappear.
     all_jobs = []
+    companies = {}  # company id -> English name, from `included`
     try:
         for page in (1, 2):
             d = get_json("https://wuzzuf.net/api/job",
                          params={"sort": "-postedAt", "page[size]": 100,
-                                 "page[number]": page})
+                                 "page[number]": page, "include": "company"})
+            for inc in d.get("included") or []:
+                if inc.get("type") == "company":
+                    nm = ((inc.get("attributes") or {}).get("name") or "").strip()
+                    if nm:
+                        companies[str(inc.get("id"))] = nm
             items = d.get("data") or []
             all_jobs.extend(items)
             if len(items) < 100:
@@ -453,9 +545,17 @@ def wuzzuf_api(keywords):
         if not remote and city and not any(c in city for c in CAIRO):
             continue  # on-site outside Cairo/Giza
         kept += 1
-        yield dict(title=title, company="",
+        rel = (job.get("relationships") or {}).get("company") or {}
+        cid = str(((rel.get("data") or {}).get("id")) or "")
+        loc_disp = " ".join(w.capitalize() for w in city.split()) if city else ""
+        if not loc_disp and remote:
+            loc_disp = "Remote"
+        body = _strip_html((a.get("description") or "") + " " + (a.get("requirements") or ""))
+        yield dict(title=title, company=companies.get(cid, ""),
                    url="https://wuzzuf.net/" + uri,
-                   source="Wuzzuf", age_min=parse_age_minutes(a.get("postedAt") or ""))
+                   source="Wuzzuf", location=loc_disp, salary=_wuzzuf_salary(a),
+                   body=body[:6000] if body else "",
+                   age_min=parse_age_minutes(a.get("postedAt") or ""))
     print(f"[info] wuzzuf_api: newest feed, kept {kept} Cairo/Giza/remote jobs")
 
 
@@ -532,7 +632,7 @@ def jooble(keywords):  # official free API: https://jooble.org/api/about
     the fast sources cover the rest. The Cairo query returns Cairo jobs;
     Gulf remote is covered by LinkedIn."""
     now = datetime.now()
-    kw = keywords[(now.hour * 3 + now.minute // 20) % len(keywords)]
+    kw = keywords[(now.hour * 3 + now.minute // 15) % len(keywords)]
     # ResultOnPage=100: the API's default page is ~30, and the Arabic
     # keywords hit that cap while fresher jobs sit deeper in the pool —
     # one bigger page costs the same single daily-quota call as a small
@@ -586,6 +686,7 @@ def jooble(keywords):  # official free API: https://jooble.org/api/about
         yield dict(note=note, title=re.sub(r"<[^>]+>", "", j.get("title", "")).strip(),
                    company=j.get("company", ""), url=j["link"],
                    snippet=re.sub(r"<[^>]+>", "", j.get("snippet", "")).strip(),
+                   location=j.get("location", ""),
                    age_min=parse_age_minutes(j.get("updated") or ""),
                    source="Jooble" + (f" ({j['source']})" if j.get("source") else ""))
     print(f"[info] jooble '{kw}': api gave {len(jobs)}, kept {kept}, "
@@ -783,8 +884,25 @@ def close_browser():
     _BROWSER["pw"] = None
 
 
+def _li_rotate(keywords):
+    """LinkedIn Egypt keywords for THIS run: ~8 at a time, rotating by time
+    slot, so the full set cycles in ~3 runs instead of all ~19 every run
+    (LinkedIn 429s when asked for everything at once). No keyword is
+    starved: the slot advances every 15 min, so every keyword is asked
+    at least once every ~45 min."""
+    kws = [k for k in keywords if k.isascii()]
+    if len(kws) <= 8:
+        return kws
+    now = datetime.now()
+    n_sub = (len(kws) + 7) // 8
+    slot = (now.hour * 4 + now.minute // 15) % n_sub
+    return kws[slot * 8:(slot + 1) * 8]
+
+
 def _iter_source(src, keywords, browser=None):
     """Yield jobs from one source: all keywords at once if it takes them, else one by one."""
+    if src is linkedin:
+        keywords = _li_rotate(keywords)
     if getattr(src, "all_kw", False):
         if getattr(src, "needs_browser", False):
             yield from src(keywords, browser=browser)
@@ -913,6 +1031,50 @@ FORASNA_PAGES = [
 ]
 
 
+def _forasna_card_info(a):
+    """Company, location and (labelled) salary from a Forasna result card.
+    Card text reads: 'Title | جديدة | منذ X | Company | - | Location | ... |
+    الراتب الأساسي: | 3000 - 5000 جنيه مصري'. Best-effort; ("", "", "")
+    when the card layout does not match. The salary is taken only from its
+    labelled field and only when it looks like a numeric range."""
+    node, card = a, None
+    for _ in range(4):
+        node = node.parent
+        if node is None:
+            break
+        if "item-details" in (node.get("class") or []):
+            card = node
+            break
+    if card is None:
+        return "", "", ""
+    parts = [p.strip() for p in card.get_text(" | ", strip=True).split("|")]
+    parts = [p for p in parts if p]
+    company = location = salary = ""
+    age_i = None
+    for i, p in enumerate(parts):
+        if re.search(r"منذ|ساعة|ساعات|يوم|أيام|دقيقة|دقائق", p):
+            age_i = i
+            break
+    if age_i is not None:
+        rest = parts[age_i + 1:]
+        for j, p in enumerate(rest):
+            if p and p != "-":
+                company = p
+                for q in rest[j + 1:]:
+                    if q == "-":
+                        continue
+                    location = q
+                    break
+                break
+    for i, p in enumerate(parts):
+        if "الراتب الأساسي" in p and i + 1 < len(parts):
+            cand = parts[i + 1]
+            if re.match(r"^\d[\d,\s]*-\s*\d[\d,\s]*جنيه", cand):
+                salary = re.sub(r"\s+", " ", cand).strip()
+            break
+    return company, location, salary
+
+
 def forasna(keywords):
     pages = list(FORASNA_PAGES)
     have = {u for u, _ in pages}
@@ -941,7 +1103,9 @@ def forasna(keywords):
             if trusted and not any(x in full for x in ("القاهرة", "الجيزة")):
                 continue  # on-site jobs only in Cairo / Giza (the remote page is not filtered)
             kept += 1
-            yield dict(title=title, company="", note="" if trusted else "🏠 من صفحة العمل من المنزل",
+            comp, loc, sal = _forasna_card_info(a)
+            yield dict(title=title, company=comp, location=loc, salary=sal,
+                       note="" if trusted else "🏠 من صفحة العمل من المنزل",
                        url=up.urljoin("https://forasna.com", a["href"]).split("?")[0],
                        source="Forasna", trusted=trusted, age_min=_age_from_card(a))
         print(f"[info] forasna {up.unquote(url)[-38:]}: {len(found)} links, kept {kept}")
@@ -988,7 +1152,7 @@ PRESET_BATCHES = {
 }
 
 START = time.time()
-DEFAULTS_VERSION = 3
+DEFAULTS_VERSION = 4
 NEW_DEFAULTS = {  # added in version 2; "online chat operator" added in version 3
     # (2026-12-06: his Jooble email-alert keyword — was missing from KEYWORDS entirely)
     "keywords": ["online chat operator",
@@ -996,6 +1160,10 @@ NEW_DEFAULTS = {  # added in version 2; "online chat operator" added in version 
                  "medical account call center", "home care specialist", "medical case management"],
     "relevant": ["medical claims", "medical approval", "medical scribe", "medical account",
                  "home care", "medical case", "case management"],
+    # version 4: BPO company blocklist (user, 2026-12-08)
+    "blocked_companies": ["Raya Contact Center", "Xceed", "Teleperformance",
+                          "Concentrix", "Sutherland", "Majorel", "Webhelp",
+                          "Etisal International", "Wasla"],
 }
 TIME_BUDGET = 420      # seconds: stop starting new searches after 7 minutes
 MAX_SEND = 30          # max messages per run (Telegram rate limits); the rest go next run
@@ -1034,12 +1202,43 @@ def tg_send(text):
     return False
 
 
+def format_age(age_min):
+    """Human Arabic age, e.g. 'الآن', 'منذ ساعتين', 'منذ 3 أيام'."""
+    if age_min is None:
+        return ""
+    try:
+        age_min = int(age_min)
+    except (TypeError, ValueError):
+        return ""
+    if age_min <= 5:
+        return "الآن"
+    if age_min < 60:
+        n = age_min
+        return ("منذ دقيقة" if n == 1 else "منذ دقيقتين" if n == 2 else
+                f"منذ {n} دقائق" if n <= 10 else f"منذ {n} دقيقة")
+    if age_min < 1440:
+        h = age_min // 60
+        return ("منذ ساعة" if h == 1 else "منذ ساعتين" if h == 2 else
+                f"منذ {h} ساعات" if h <= 10 else f"منذ {h} ساعة")
+    d = age_min // 1440
+    return ("منذ يوم" if d == 1 else "منذ يومين" if d == 2 else
+            f"منذ {d} أيام" if d <= 10 else f"منذ {d} يوم")
+
+
 def notify(j):
-    msg = f"🆕 {j['title']}\n🏢 {j['company'] or '-'}\n🌐 {j['source']}"
+    lines = [f"🆕 {j['title']}", f"🏢 {j['company'] or '-'}"]
+    if j.get("location"):
+        lines.append(f"📍 {j['location']}")
+    age = format_age(j.get("age_min"))
+    if age:
+        lines.append(f"🕐 {age}")
+    if j.get("salary"):
+        lines.append(f"💰 {j['salary']}")
+    lines.append(f"🌐 {j['source']}")
     if j.get("note"):
-        msg += f"\n{j['note']}"
-    msg += f"\n🔗 {j['url']}"
-    return tg_send(msg)
+        lines.append(j["note"])
+    lines.append(f"🔗 {j['url']}")
+    return tg_send("\n".join(lines))
 
 
 def send(text):
@@ -1072,25 +1271,280 @@ def same_job_key(j):
     return None
 
 
+def _norm_company(s):
+    return re.sub(r"\s+", " ", (s or "").lower()).strip()
+
+
+def _whole_word(text, word):
+    return re.search(r"(?<![a-z0-9])" + re.escape(word) + r"(?![a-z0-9])", text) is not None
+
+
+def _blocked_entry_matches(company_norm, entry):
+    """One blocked name against a normalized company: a single word must
+    match as a WHOLE word ('etisal' never matches 'etisalat'); a multi-word
+    name matches as a phrase, or by its first word as a whole word
+    ('Raya Contact Center' also blocks a plain 'Raya')."""
+    e = _norm_company(entry)
+    if not e:
+        return False
+    words = e.split()
+    if len(words) == 1:
+        return _whole_word(company_norm, words[0])
+    if e in company_norm:
+        return True
+    return _whole_word(company_norm, words[0])
+
+
+def is_blocked_company(company, blocked=None):
+    """True if the company is on the blocklist. Empty company -> False
+    (the blocklist cannot filter company-less jobs; the caller may still
+    use the LinkedIn URL slug as a fallback)."""
+    cn = _norm_company(company)
+    if not cn:
+        return False
+    return any(_blocked_entry_matches(cn, b)
+               for b in (blocked if blocked is not None else DEFAULT_BLOCKED_COMPANIES))
+
+
+def _company_from_linkedin_url(url):
+    """Company slug from a LinkedIn job URL ('...-at-concentrix-4483355423'
+    -> 'concentrix'). Fallback when the card has no company."""
+    m = re.search(r"-at-([a-z0-9][a-z0-9\-]*?)(?:-\d+)?/?$", (url or "").lower())
+    if not m:
+        return ""
+    return m.group(1).replace("-", " ").strip()
+
+
+def _norm_title(t):
+    """Title for dedup: lowercase, punctuation stripped, whitespace
+    collapsed. Seniority/branch words are NOT stripped: 'Senior X' vs 'X'
+    are different jobs, and stripping them would wrongly merge distinct
+    postings."""
+    t = re.sub(r"[^\w\s\u0600-\u06ff]", " ", (t or "").lower())
+    return re.sub(r"\s+", " ", t).strip()
+
+
+def _dedup_key_v2(j):
+    """New dedup key: normalized title + company + location (when known), so
+    genuinely different jobs at one company (different branch/role) are NOT
+    merged. None when there is no company — a title+location key without a
+    company could merge two different employers' jobs, so it is never
+    persisted (consider() uses a title-only key in-run only instead).
+    The legacy same_job_key() is still checked too, so keys already stored
+    in seen.json stay valid."""
+    if not j.get("company"):
+        return None
+    title = _norm_title(j.get("title") or "")
+    if not title:
+        return None
+    key = "k2|" + title + "|" + _norm_company(j["company"])
+    loc = _norm_company(j.get("location") or "")
+    if loc:
+        key += "|" + loc
+    return key
+
+
+BODY_CHECK_MAX_FETCHES = 8
+BODY_CHECK_MAX_SECONDS = 60
+
+
+def _excluded_term(low):
+    """Which EXCLUDE entry matches this lowercased text ('' if none).
+    Same whole-word rule as is_excluded, but reports the term for logging."""
+    for x in EXCLUDE:
+        if not x:
+            continue
+        if x.isascii():
+            if re.search(r"(?<![a-z0-9])" + re.escape(x) + r"(?![a-z0-9])", low):
+                return x
+        elif x in low:
+            return x
+    return ""
+
+
+def _fetch_body_text(j):
+    """Fetch a job's description text, or None when it cannot be fetched
+    (fail-open: the caller keeps the job). Wuzzuf already carries the body
+    in the feed (j['body']); Jooble is skipped (its snippet is already
+    checked); browser sources have no detail fetch. LinkedIn needs the
+    description block on the guest page — if it is absent, None (never
+    guess from page chrome). Forasna/Tanqeeb take a slice around the
+    description section, cut before related jobs / footer."""
+    if j.get("body"):
+        return j["body"]
+    src = j.get("source", "")
+    if src.startswith("Jooble"):
+        return None
+    url = j.get("url") or ""
+    if not url:
+        return None
+    try:
+        soup = get(url)
+    except Exception as e:
+        print(f"[info] body fetch failed {src}: {str(e)[:50]}")
+        return None
+    text = soup.get_text(" ", strip=True)
+    if src.startswith("LinkedIn"):
+        el = soup.select_one(".description__text") or soup.select_one(".show-more-less-html__markup")
+        if el is None:
+            return None
+        return el.get_text(" ", strip=True)[:8000]
+    if src.startswith("Forasna"):
+        start = text.find("المهام الوظيفية")
+        body = text[start:] if start >= 0 else text[:2500]
+        for marker in ("وظائف مشابهة", "وظائف أخرى", "وظائف ذات صلة", "قد يعجبك", "تصفح الشركات"):
+            cut = body.find(marker)
+            if cut > 0:
+                body = body[:cut]
+                break
+        return body[:8000]
+    if src.startswith("Tanqeeb"):
+        starts = [i for i in (text.find("Qualifications:"), text.find("Job Description:")) if i >= 0]
+        if not starts:
+            return None
+        body = text[min(starts):]
+        for marker in ("Similar Jobs", "More jobs", "Recommended Jobs", "About TanQeeb"):
+            cut = body.find(marker)
+            if cut > 0:
+                body = body[:cut]
+                break
+        return body[:8000]
+    return None
+
+
+def body_excluded(j, body=None):
+    """True if the job's BODY requires B2/fluent/excellent English/German/
+    French (whole-word for B2/C1/C2, same rule as the title check).
+    False when there is no body text (fail-open)."""
+    text = body if body is not None else (j.get("body") or "")
+    if not text:
+        return False
+    return bool(_excluded_term(text.lower()))
+
+
 HELP = ("أوامر التحكم (ابعتها للبوت هنا):\n"
         "/add كلمة ← يدور على كلمة جديدة (مثال: /add محاسب)\n"
         "/remove كلمة ← يشيل كلمة\n"
         "/exclude كلمة ← يستبعد أي وظيفة عنوانها فيه الكلمة دي\n"
         "/unexclude كلمة ← يرجع الكلمة المستبعدة\n"
+        "/block-company اسم الشركة ← يمنع وظايف الشركة دي من كل المصادر (مثال: /block-company Xceed)\n"
+        "/unblock-company اسم الشركة ← يرجع الشركة\n"
+        "/applied ← رد بيها على رسالة وظيفة عشان تعلّم إنك قدمت عليها (أو: /applied رابط الوظيفة)\n"
+        "/save ← رد بيها على رسالة وظيفة عشان تحفظها (أو: /save رابط الوظيفة)\n"
+        "/unapply رابط الوظيفة ← يشيل علامة التقديم\n"
+        "/unsave رابط الوظيفة ← يشيل الحفظ\n"
+        "/list-applied ← الوظايف اللي قدمت عليها\n"
+        "/list-saved ← الوظايف المحفوظة\n"
         "/list ← يعرض الإعدادات الحالية\n"
         "التغيير بيتطبق في الدورة الجاية (خلال دقايق).")
 
 
-def apply_command(st, text):
+_URL_RE = re.compile(r"https?://\S+")
+
+
+def _url_from_text(t):
+    m = _URL_RE.search(t or "")
+    if not m:
+        return ""
+    return m.group(0).rstrip(").,>]\"'").strip()
+
+
+def _job_info_from_message(text):
+    """title/company/location parsed from a job message the bot sent."""
+    info = {"title": "", "company": "", "location": ""}
+    for line in (text or "").splitlines():
+        line = line.strip()
+        if line.startswith("🆕"):
+            info["title"] = line[1:].strip()
+        elif line.startswith("🏢"):
+            c = line[1:].strip()
+            info["company"] = "" if c == "-" else c
+        elif line.startswith("📍"):
+            info["location"] = line[1:].strip()
+    return info
+
+
+def _mark_job(state, bucket, url, info):
+    """Record a job as applied/saved. Returns False if already recorded."""
+    items = state.setdefault(bucket, [])
+    if any(it.get("url") == url for it in items):
+        return False
+    key = _dedup_key_v2({"title": info.get("title", ""), "company": info.get("company", ""),
+                         "location": info.get("location", "")}) or ""
+    items.append({"url": url, "title": info.get("title", "") or url,
+                  "key": key, "date": datetime.now().strftime("%Y-%m-%d %H:%M")})
+    return True
+
+
+def _unmark_job(state, bucket, url):
+    items = state.setdefault(bucket, [])
+    before = len(items)
+    state[bucket] = [it for it in items if it.get("url") != url]
+    return len(state[bucket]) < before
+
+
+def _list_marked(state, bucket, label):
+    items = state.get(bucket) or []
+    if not items:
+        return f"📭 {label}: مفيش حاجة لسه."
+    lines = [f"{label} ({len(items)}):"]
+    for it in items[-20:]:
+        lines.append("• " + (it.get("title") or it.get("url", "")) + " — " + (it.get("date") or ""))
+    if len(items) > 20:
+        lines.append(f"… و{len(items) - 20} كمان قبل كده.")
+    return "\n".join(lines)
+
+
+def apply_command(st, text, reply_text=None, state=None):
     cmd, _, arg = text.partition(" ")
     cmd, arg = cmd.lower().split("@")[0], arg.strip()
     low = arg.lower()
     if cmd in ("/start", "/help"):
         return HELP
     if cmd == "/list":
+        blocked = st.get("blocked_companies") or []
         return ("🔎 كلمات البحث:\n" + "\n".join("• " + k for k in st["keywords"])
                 + "\n\n🚫 المستبعد من العناوين:\n"
-                + ("\n".join("• " + k for k in st["exclude"]) or "(مفيش)"))
+                + ("\n".join("• " + k for k in st["exclude"]) or "(مفيش)")
+                + "\n\n🏢 الشركات المحظورة:\n"
+                + ("\n".join("• " + k for k in blocked) or "(مفيش)"))
+    if cmd in ("/list-applied", "/list-saved"):
+        if state is None:
+            return "الأمر ده محتاج حالة البوت — جرّب تاني في الدورة الجاية."
+        return _list_marked(state, "applied" if cmd == "/list-applied" else "saved",
+                            "📌 قدمت عليها" if cmd == "/list-applied" else "💾 المحفوظة")
+    if cmd in ("/applied", "/save", "/unapply", "/unsave"):
+        if state is None:
+            return "الأمر ده محتاج حالة البوت — جرّب تاني في الدورة الجاية."
+        url = _url_from_text(arg) or _url_from_text(reply_text)
+        if not url:
+            return ("ابعت الأمر ده رد على رسالة وظيفة، أو حط رابط الوظيفة بعده. "
+                    "مثال: " + cmd + " https://wuzzuf.net/jobs/p/xxxx")
+        info = _job_info_from_message(reply_text)
+        bucket = "applied" if cmd in ("/applied", "/unapply") else "saved"
+        if cmd in ("/applied", "/save"):
+            ok = _mark_job(state, bucket, url, info)
+            if not ok:
+                return "دي متسجلة أصلاً."
+            what = "علّمت إنك قدمت عليها: " if cmd == "/applied" else "حفظتها: "
+            return "✅ " + what + (info.get("title") or url)
+        ok = _unmark_job(state, bucket, url)
+        return "🗑 شلتها." if ok else "الرابط ده مش متسجل أصلاً."
+    if cmd in ("/block-company", "/unblock-company"):
+        if not arg:
+            return "اكتب اسم الشركة بعد الأمر، مثال: " + cmd + " Xceed"
+        items = [x.strip() for x in re.split(r"[,\n\u060c]", arg) if x.strip()]
+        blocked = st.setdefault("blocked_companies", [])
+        if cmd == "/block-company":
+            added = []
+            for it in items:
+                if it.lower() not in [b.lower() for b in blocked]:
+                    blocked.append(it)
+                    added.append(it)
+            return ("🚫 منعت وظايف: " + "، ".join(added)) if added else "الشركة دي محظورة أصلاً."
+        lows = [x.lower() for x in items]
+        st["blocked_companies"] = [b for b in blocked if b.lower() not in lows]
+        return "↩️ رجّعت: " + "، ".join(items)
     if cmd in ("/add", "/remove", "/exclude", "/unexclude") and not arg:
         return "اكتب الكلمة بعد الأمر، مثال: " + cmd + " محاسب"
     items = [x.strip() for x in re.split(r"[,\n\u060c]", arg) if x.strip()]
@@ -1145,7 +1599,9 @@ def handle_commands(state):
             continue  # ignore anyone else
         text = (m.get("text") or "").strip()
         if text.startswith("/"):
-            reply = apply_command(state["settings"], text)
+            reply = apply_command(state["settings"], text,
+                                  reply_text=(m.get("reply_to_message") or {}).get("text", ""),
+                                  state=state)
             if reply:
                 print("[info] command:", text[:40])
                 send(reply)
@@ -1172,6 +1628,9 @@ def main():
     st.setdefault("keywords", list(KEYWORDS))
     st.setdefault("relevant", list(RELEVANT))
     st.setdefault("exclude", list(EXCLUDE))
+    st.setdefault("blocked_companies", [])
+    state.setdefault("applied", [])
+    state.setdefault("saved", [])
     if st.get("defaults_version", 1) < DEFAULTS_VERSION:  # merge new built-in keywords once
         for k in reversed(NEW_DEFAULTS["keywords"]):
             if k.lower() not in [x.lower() for x in st["keywords"]]:
@@ -1179,6 +1638,9 @@ def main():
         for k in NEW_DEFAULTS["relevant"]:
             if k not in st["relevant"]:
                 st["relevant"].append(k)
+        for k in NEW_DEFAULTS.get("blocked_companies", []):
+            if k.lower() not in [x.lower() for x in st.get("blocked_companies", [])]:
+                st.setdefault("blocked_companies", []).append(k)
         st["defaults_version"] = DEFAULTS_VERSION
     done_batches = state.setdefault("batches", [])
     for name, kws in PRESET_BATCHES.items():
@@ -1195,16 +1657,46 @@ def main():
 
     cands, batch = [], set()
     late = {"n": 0}
+    applied_urls = {a.get("url") for a in state.get("applied", []) if a.get("url")}
+    applied_keys = {a.get("key") for a in state.get("applied", []) if a.get("key")}
+    blocked = st.get("blocked_companies")
+    if blocked is None:
+        blocked = list(DEFAULT_BLOCKED_COMPANIES)
 
     def consider(j):
-        """Keep a job only if it is new, not excluded, and relevant to your keywords.
+        """Keep a job only if it is new, not excluded, not from a blocked
+        company, not already applied to, and relevant to your keywords.
         Age is NOT a filter (user correction 2026-12-04): every new matching job
         goes out, however old; age is only counted so lateness stays visible."""
         low = j["title"].lower()
-        key2 = same_job_key(j)
+        # LinkedIn slug fallback: the card usually has the company, but if
+        # it does not, the URL slug after "-at-" names it.
+        if not j.get("company") and str(j.get("source", "")).startswith("LinkedIn"):
+            j["company"] = _company_from_linkedin_url(j.get("url") or "")
+        if is_blocked_company(j.get("company") or "", blocked):
+            print(f"[info] company-block: {j['title']} | {j.get('company', '')} | {j['source']}")
+            return
+        key_legacy = same_job_key(j)
+        key_v2 = _dedup_key_v2(j)
+        batch_only = None
+        if not key_legacy:
+            # No company: title-only key, in THIS run's batch only — never
+            # persisted, so a same-title job from another employer next run
+            # is not hidden forever.
+            batch_only = "t|" + _norm_title(j.get("title") or "")
+            loc = _norm_company(j.get("location") or "")
+            if loc:
+                batch_only += "|" + loc
         dbg = str(j.get("source", "")).startswith("Jooble")
+        if (j["url"] in applied_urls
+                or (key_legacy and key_legacy in applied_keys)
+                or (key_v2 and key_v2 in applied_keys)):
+            print(f"[info] applied-drop: {j['title']} | {j.get('company', '')}")
+            return
         if (j["url"] in seen or j["url"] in batch
-                or (key2 and (key2 in seen or key2 in batch))):
+                or (key_legacy and (key_legacy in seen or key_legacy in batch))
+                or (key_v2 and (key_v2 in seen or key_v2 in batch))
+                or (batch_only and batch_only in batch)):
             if dbg:
                 print(f"[dbg] jooble drop seen: {j['title']} | {j.get('company','')} | {j['url']}")
             return
@@ -1219,8 +1711,12 @@ def main():
         if (j.get("age_min") or 0) > 30:
             late["n"] += 1
         batch.add(j["url"])
-        if key2:
-            batch.add(key2)
+        if key_legacy:
+            batch.add(key_legacy)
+        if key_v2:
+            batch.add(key_v2)
+        if batch_only:
+            batch.add(batch_only)
         cands.append(j)
 
     # Phase 1 — fast HTTP sources in PARALLEL (each is I/O-bound). Before this,
@@ -1294,6 +1790,31 @@ def main():
     finally:
         close_browser()
 
+    # Phase 3 — body-text check: drop jobs whose DESCRIPTION (not just the
+    # title) requires B2/fluent/excellent English/German/French. Only jobs
+    # that already passed the title filters get here; at most 8 detail
+    # fetches per run, ~60 s total, fail-open (fetch error = keep the job).
+    # Jooble is skipped (its snippet is already checked) and Wuzzuf needs
+    # no fetch (its feed already carries the body). The baseline first run
+    # skips this: nothing is sent, so there is nothing to drop.
+    if cands and not first_run:
+        fetches = 0
+        deadline = min(START + TIME_BUDGET - 30, time.time() + BODY_CHECK_MAX_SECONDS)
+        kept_cands = []
+        for j in cands:
+            body = j.get("body") or ""
+            if not body and fetches < BODY_CHECK_MAX_FETCHES and time.time() < deadline:
+                if str(j.get("source", "")).startswith(("LinkedIn", "Forasna", "Tanqeeb")):
+                    body = _fetch_body_text(j) or ""
+                    fetches += 1
+            if body and body_excluded(j, body):
+                print(f"[info] body-drop ({_excluded_term(body.lower())}): "
+                      f"{j['title']} | {j['source']}")
+                batch.discard(j["url"])  # also drops it from the Tanqeeb queue drain
+                continue
+            kept_cands.append(j)
+        cands = kept_cands
+
     done = []
     if first_run:  # first run only builds the baseline, no spam
         done = cands
@@ -1309,6 +1830,9 @@ def main():
         k = same_job_key(j)
         if k:
             seen_list.append(k)
+        k2 = _dedup_key_v2(j)
+        if k2 and k2 != k:
+            seen_list.append(k2)
     if queued_jobs:  # only clear queue entries that were really delivered
         # (or were already known): a Telegram failure must not lose them.
         # A queue job stays only if it was accepted as a candidate (in batch)
