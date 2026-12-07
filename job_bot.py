@@ -13,7 +13,7 @@ signal the bot can see — the public search cards and the guest job page do NOT
 contain the workplace type at all (verified 2026-12-04 by reading the real page
 HTML), so a job LinkedIn's index calls remote can still be on-site. The
 warning note on every Gulf job is the guard."""
-import json, os, random, re, time, urllib.parse as up
+import json, os, random, re, sys, time, urllib.parse as up
 from datetime import datetime
 from pathlib import Path
 import requests
@@ -317,7 +317,14 @@ def linkedin(kw):  # public guest endpoint, no login
     u = ("https://www.linkedin.com/jobs-guest/jobs/api/seeMoreJobPostings/search?"
          + up.urlencode({"keywords": kw, "location": "Egypt", "f_TPR": "r86400",
                          "sortBy": "DD", "start": 0}))
-    for li in linkedin_get(u).select("li"):
+    try:
+        soup = linkedin_get(u)
+    except Exception as e:
+        # One keyword's 429 must not kill the other ~20 keywords: skip it,
+        # the next run retries it (already-seen jobs are skipped anyway).
+        print(f"[warn] linkedin '{kw}': {str(e)[:50]}")
+        return
+    for li in soup.select("li"):
         a = li.select_one("a.base-card__full-link")
         if a:
             yield dict(title=txt(li.select_one(".base-search-card__title")),
