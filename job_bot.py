@@ -64,6 +64,76 @@ EXCLUDE = ["fluent english", "excellent english", "german", "french", "b2", "c1"
 
 TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN", "")
 CHAT = os.environ.get("TELEGRAM_CHAT_ID", "")
+# VM runs have no env token: the bot token lives in Muse's registered
+# Telegram connection (custom.telegram) and is resolved per call by its
+# helper — it is never stored in a file, env var or log. CHAT (his private
+# chat with the bot) is discovered once from getUpdates and kept in a local
+# file OUTSIDE the repo: the repo is public, so it must never go into
+# seen.json. GitHub runs always have both env vars set, so they are
+# unaffected by all of this.
+CHAT_FILE = Path.home() / "workspace" / "jobbot" / ".telegram_chat_id"
+_TG_HELPER = None
+
+
+def _tg_api(method, params=None):
+    """Call the Telegram Bot API and return the parsed JSON body.
+    Direct requests when the env token is set (GitHub Actions); otherwise
+    the Muse connector helper, which resolves the token at call time
+    (VM runs). Raises on transport errors; Telegram-side errors come back
+    as {"ok": false, ...} (direct) or as an exception (helper)."""
+    if TOKEN:
+        url = f"https://api.telegram.org/bot{TOKEN}/{method}"
+        if params is None:
+            r = requests.get(url, timeout=20)
+        else:
+            r = requests.post(url, data=params, timeout=20)
+        try:
+            return r.json()
+        except Exception:
+            r.raise_for_status()
+            raise
+    global _TG_HELPER
+    if _TG_HELPER is None:
+        sys.path.insert(0, "/home/hatch/workspace/custom-connectors/custom.telegram/bin")
+        from telegram_bot import call as _call
+        _TG_HELPER = _call
+    return _TG_HELPER(method, params or {})
+
+
+def resolve_chat_id():
+    """CHAT from env, else the local file, else discover it from getUpdates
+    (the first private chat that messaged the bot) and save it locally.
+    Returns "" when it cannot be known yet — callers must then NOT send
+    (and must not mark jobs seen), so nothing is lost."""
+    global CHAT
+    if CHAT:
+        return CHAT
+    try:
+        saved = CHAT_FILE.read_text().strip()
+        if saved:
+            CHAT = saved
+            return CHAT
+    except Exception:
+        pass
+    try:
+        res = _tg_api("getUpdates", {"limit": 20})
+        for u in res.get("result", []):
+            msg = u.get("message") or {}
+            chat = msg.get("chat") or {}
+            if chat.get("type") == "private" and chat.get("id"):
+                CHAT = str(chat["id"])
+                try:
+                    CHAT_FILE.write_text(CHAT)
+                    os.chmod(CHAT_FILE, 0o600)
+                except Exception:
+                    pass
+                print("[info] telegram: discovered chat id, saved locally")
+                return CHAT
+    except Exception as e:
+        print("[warn] telegram chat discovery:", str(e)[:60])
+    return ""
+
+
 SEEN_FILE = Path("seen.json")
 HEADERS = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
                          "(KHTML, like Gecko) Chrome/124.0 Safari/537.36",
@@ -321,14 +391,24 @@ def wuzzuf_api(keywords):
             return (name.get("en") or obj.get("name") or "").strip().lower()
         return (obj.get("name") or "").strip().lower()
 
+    # Two pages (200 newest jobs): page 1 alone only covers the last few
+    # hours, so after any missed run the older jobs would never reappear.
+    all_jobs = []
     try:
-        d = get_json("https://wuzzuf.net/api/job",
-                     params={"sort": "-postedAt", "page[size]": 100})
+        for page in (1, 2):
+            d = get_json("https://wuzzuf.net/api/job",
+                         params={"sort": "-postedAt", "page[size]": 100,
+                                 "page[number]": page})
+            items = d.get("data") or []
+            all_jobs.extend(items)
+            if len(items) < 100:
+                break  # last page
     except Exception as e:
         print(f"[warn] wuzzuf_api: {str(e)[:80]}")
-        return
+        if not all_jobs:
+            return
     kept = 0
-    for job in d.get("data") or []:
+    for job in all_jobs:
         a = job.get("attributes") or {}
         title = (a.get("title") or "").strip()
         uri = a.get("uri") or ""
@@ -388,15 +468,21 @@ def jooble(keywords):  # official free API: https://jooble.org/api/about
     now = datetime.now()
     kw = keywords[(now.hour * 3 + now.minute // 20) % len(keywords)]
     try:
+        # ResultOnPage=100: the API's default page is ~30, and the Arabic
+        # keywords hit that cap while fresher jobs sit deeper in the pool —
+        # one bigger page costs the same single daily-quota call as a small
+        # one. radius=40 matches his Jooble email alerts (Cairo, 40 km).
         r = requests.post(f"https://jooble.org/api/{key}",
-                          json={"keywords": kw, "location": "Cairo, Egypt"}, timeout=25)
+                          json={"keywords": kw, "location": "Cairo, Egypt",
+                                "radius": "40", "ResultOnPage": 100}, timeout=25)
         r.raise_for_status()
     except requests.exceptions.HTTPError as e:
         if e.response is not None and e.response.status_code == 429:
             print("[warn] jooble: daily limit hit (429) — skipping until midnight UTC")
             return
         raise
-    jobs = r.json().get("jobs", [])
+    resp = r.json()
+    jobs = resp.get("jobs", [])
     kept = 0
     places = []
     for j in jobs:
@@ -443,7 +529,8 @@ def jooble(keywords):  # official free API: https://jooble.org/api/about
                    snippet=re.sub(r"<[^>]+>", "", j.get("snippet", "")).strip(),
                    age_min=parse_age_minutes(j.get("updated") or ""),
                    source="Jooble" + (f" ({j['source']})" if j.get("source") else ""))
-    print(f"[info] jooble '{kw}': api gave {len(jobs)}, kept {kept}, places e.g. {places}")
+    print(f"[info] jooble '{kw}': api gave {len(jobs)}, kept {kept}, "
+          f"total {resp.get('totalCount')}, places e.g. {places}")
 
 
 jooble.all_kw = True
@@ -822,8 +909,12 @@ SOURCES = [
 
 # Browser sources — main() runs these one after another on ONE shared Chromium
 # (get_browser), instead of launching a browser per source.
+# Shaghalni first: Bayt's Cloudflare challenge waits used to eat the whole
+# time budget before Shaghalni ever ran. tanqeeb_b is gone (2026-12-07):
+# it gets 403 on GitHub's IPs and there is no working browser on the VM —
+# the VM fetcher queue is the only Tanqeeb path now.
 BROWSER_SOURCES = [
-    bayt_b, tanqeeb_b, shaghalni_all, jobzella_all,
+    shaghalni_all, bayt_b, jobzella_all,
 ]
 
 
@@ -853,28 +944,33 @@ MAX_SEEN = 8000
 
 
 def tg_send(text):
-    """True only if Telegram really accepted the message. Waits when Telegram says 'slow down'."""
-    if not (TOKEN and CHAT):
-        print(text, "\n")
-        return True
+    """True only if Telegram really accepted the message. Waits when Telegram says 'slow down'.
+    Returns False when sending is impossible (e.g. chat id not known yet) —
+    callers treat that as 'not delivered', so the job stays unsent and is
+    retried on the next run instead of being marked seen and lost."""
+    chat = resolve_chat_id()
+    if not chat:
+        print("[warn] telegram: cannot send, chat id unknown — send /start to the bot once, "
+              "the next run will discover it and deliver")
+        return False
     for _ in range(4):
         try:
-            r = requests.post(f"https://api.telegram.org/bot{TOKEN}/sendMessage",
-                              data={"chat_id": CHAT, "text": text[:4000]}, timeout=20)
+            res = _tg_api("sendMessage", {"chat_id": chat, "text": text[:4000]})
         except Exception as e:
             print("[warn] telegram send:", str(e)[:60])
             time.sleep(3)
             continue
-        if r.status_code == 200:
+        if res.get("ok"):
             return True
-        if r.status_code == 429:
+        code = res.get("error_code", 0)
+        if code == 429:
             try:
-                wait = r.json().get("parameters", {}).get("retry_after", 5)
+                wait = res.get("parameters", {}).get("retry_after", 5)
             except Exception:
                 wait = 5
             time.sleep(min(wait + 1, 60))
             continue
-        print("[warn] telegram", r.status_code, r.text[:80])
+        print("[warn] telegram", code, str(res.get("description", ""))[:80])
         return False
     return False
 
@@ -975,18 +1071,18 @@ def apply_command(st, text):
 
 def handle_commands(state):
     """Read messages you sent to the bot and apply them (only from YOUR chat)."""
-    if not (TOKEN and CHAT):
-        return
+    chat = resolve_chat_id()
+    if not chat:
+        return  # chat unknown yet: cannot tell whose commands these are
     try:
-        r = requests.get(f"https://api.telegram.org/bot{TOKEN}/getUpdates",
-                         params={"offset": state.get("tg_offset", 0)}, timeout=20).json()
+        r = _tg_api("getUpdates", {"offset": state.get("tg_offset", 0)})
     except Exception as e:
         print("[warn] telegram commands:", e)
         return
     for u in r.get("result", []):
         state["tg_offset"] = u["update_id"] + 1
         m = u.get("message") or {}
-        if str(m.get("chat", {}).get("id")) != str(CHAT):
+        if str(m.get("chat", {}).get("id")) != str(chat):
             continue  # ignore anyone else
         text = (m.get("text") or "").strip()
         if text.startswith("/"):
@@ -1079,6 +1175,7 @@ def main():
     # run sends them (via consider, so dedup + relevance still apply) and
     # clears the queue. The workflow commits tanqeeb_queue.json back with seen.json.
     qfile = Path("tanqeeb_queue.json")
+    queued_jobs = []  # cleared only for entries really delivered (see below)
     if qfile.exists():
         try:
             queued = json.loads(qfile.read_text())
@@ -1088,8 +1185,8 @@ def main():
             print(f"[info] tanqeeb queue: {len(queued)} jobs from the VM fetcher")
             for j in queued:
                 if isinstance(j, dict) and j.get("url") and j.get("title"):
+                    queued_jobs.append(j)
                     consider(j)
-            qfile.write_text("[]")
 
     def collect(src):
         out = []
@@ -1113,9 +1210,12 @@ def main():
     # Phase 2 — browser sources, one after another on ONE shared Chromium.
     # Playwright is not thread-safe, so these stay sequential — but sharing the
     # browser removes a Chromium launch per source.
+    if os.environ.get("JOBBOT_NO_BROWSER"):
+        print("[info] browser sources skipped: no working browser on this VM "
+              "(Chromium cannot reach the internet through the egress proxy)")
     browser = None
     try:
-        for src in BROWSER_SOURCES:
+        for src in ([] if os.environ.get("JOBBOT_NO_BROWSER") else BROWSER_SOURCES):
             if time.time() - START > TIME_BUDGET:
                 print("[warn] time budget reached, skipping", getattr(src, "__name__", "src"))
                 continue
@@ -1150,6 +1250,17 @@ def main():
         k = same_job_key(j)
         if k:
             seen_list.append(k)
+    if queued_jobs:  # only clear queue entries that were really delivered
+        # (or were already known): a Telegram failure must not lose them.
+        # A queue job stays only if it was accepted as a candidate (in batch)
+        # but not delivered; rejected ones (irrelevant / excluded / seen)
+        # are dropped so the queue cannot fill with junk.
+        sent_urls = {j["url"] for j in done}
+        remaining = [j for j in queued_jobs
+                     if j.get("url") in batch and j.get("url") not in sent_urls]
+        qfile.write_text(json.dumps(remaining, ensure_ascii=False))
+        if remaining:
+            print(f"[info] tanqeeb queue: {len(remaining)} jobs kept for next run (not delivered)")
     from collections import Counter
     per = Counter(j["source"].split(" ")[0] for j in done)
     left = len(cands) - len(done)
