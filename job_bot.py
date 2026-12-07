@@ -296,6 +296,18 @@ def _ascii_kw():
 
 
 
+# LinkedIn 429 circuit breaker (per run): one throttled keyword costs up
+# to 65 s of retries, so if LinkedIn is throttling this IP, two 429s in a
+# row mean stop asking it this run instead of burning ~20 min on 20
+# keywords. Jobs are not lost — already-seen jobs are skipped and the
+# next run retries.
+_LI_429 = [0]
+
+
+def _li_throttled():
+    return _LI_429[0] >= 2
+
+
 def linkedin_get(url):
     """LinkedIn often answers 429 (too many requests) to GitHub servers: wait and retry."""
     for wait in (0, 20, 45):
@@ -311,6 +323,8 @@ def linkedin_get(url):
 def linkedin(kw):  # public guest endpoint, no login
     if kw not in _ascii_kw():
         return
+    if _li_throttled():
+        return
     time.sleep(random.uniform(1, 2.5))
     # r86400 = last 24 hours. Already-seen jobs are skipped, so a blocked run loses nothing:
     # the job is simply picked up on the next run that gets through.
@@ -322,8 +336,10 @@ def linkedin(kw):  # public guest endpoint, no login
     except Exception as e:
         # One keyword's 429 must not kill the other ~20 keywords: skip it,
         # the next run retries it (already-seen jobs are skipped anyway).
+        _LI_429[0] += 1
         print(f"[warn] linkedin '{kw}': {str(e)[:50]}")
         return
+    _LI_429[0] = 0
     for li in soup.select("li"):
         a = li.select_one("a.base-card__full-link")
         if a:
@@ -340,6 +356,8 @@ def linkedin_arab(_keywords):
         return
     query = " OR ".join(f'"{t}"' for t in terms)
     for country in ARAB_COUNTRIES[:4]:  # 4 requests only, LinkedIn answers 429 to many requests
+        if _li_throttled():
+            break
         time.sleep(random.uniform(1, 2.5))
         u = ("https://www.linkedin.com/jobs-guest/jobs/api/seeMoreJobPostings/search?"
              + up.urlencode({"keywords": query, "location": country, "f_TPR": "r86400",
@@ -347,8 +365,10 @@ def linkedin_arab(_keywords):
         try:
             soup = linkedin_get(u)
         except Exception as e:
+            _LI_429[0] += 1
             print(f"[warn] linkedin gulf {country}: {str(e)[:50]}")
             continue
+        _LI_429[0] = 0
         n = 0
         for li in soup.select("li"):
             a = li.select_one("a.base-card__full-link")
@@ -446,6 +466,46 @@ wuzzuf_api.all_kw = True
 # to requests/curl. Only the browser version below (bayt_b) gets through.
 
 
+def _jooble_post(payload):
+    """POST one search to the Jooble API and return the parsed JSON.
+    Env key first; otherwise the registered custom.jooble connector (the
+    key is swapped in on egress, never stored in a file or env var).
+    Returns None when there is no usable key (caller skips Jooble)."""
+    key = os.environ.get("JOOBLE_API_KEY")
+    if key:
+        r = requests.post(f"https://jooble.org/api/{key}", json=payload, timeout=25)
+        r.raise_for_status()
+        return r.json()
+    try:
+        import urllib.request
+        import urllib.error
+        sys.path.insert(0, "/opt/muse/skills/custom-connector-setup/bin")
+        from dynamic_credentials import (dynamic_credential_entry,
+                                         add_surrogate_to_request,
+                                         read_json_response)
+
+        class _NoRedirect(urllib.request.HTTPRedirectHandler):
+            def redirect_request(self, *args):
+                raise RuntimeError("redirect refused")
+
+        surr = str(dynamic_credential_entry("custom.jooble")["surrogate"]).strip()
+        req = urllib.request.Request(f"https://jooble.org/api/{surr}",
+                                     data=json.dumps(payload).encode(), method="POST")
+        req.add_header("Content-Type", "application/json")
+        add_surrogate_to_request(req, "custom.jooble", allowed_hosts=["jooble.org"])
+        with urllib.request.build_opener(_NoRedirect()).open(req, timeout=25) as resp:
+            return read_json_response(resp)
+    except urllib.error.HTTPError as e:
+        if e.code == 429:
+            print("[warn] jooble: daily limit hit (429) — skipping until midnight UTC")
+            return None
+        raise
+    except Exception:
+        print("[warn] jooble: no API key — set JOOBLE_API_KEY or register the "
+              "custom.jooble connector (one-time secure setup)")
+        return None
+
+
 def jooble(keywords):  # official free API: https://jooble.org/api/about
     """Jooble's free plan is 100 requests/day per key (resets midnight UTC;
     429 = daily limit exceeded). The old code made ~60 calls PER RUN (one per
@@ -469,26 +529,16 @@ def jooble(keywords):  # official free API: https://jooble.org/api/about
     other boards, already delayed), so a ~10-hour cycle per keyword is fine;
     the fast sources cover the rest. The Cairo query returns Cairo jobs;
     Gulf remote is covered by LinkedIn."""
-    key = os.environ.get("JOOBLE_API_KEY")
-    if not key:
-        return
     now = datetime.now()
     kw = keywords[(now.hour * 3 + now.minute // 20) % len(keywords)]
-    try:
-        # ResultOnPage=100: the API's default page is ~30, and the Arabic
-        # keywords hit that cap while fresher jobs sit deeper in the pool —
-        # one bigger page costs the same single daily-quota call as a small
-        # one. radius=40 matches his Jooble email alerts (Cairo, 40 km).
-        r = requests.post(f"https://jooble.org/api/{key}",
-                          json={"keywords": kw, "location": "Cairo, Egypt",
-                                "radius": "40", "ResultOnPage": 100}, timeout=25)
-        r.raise_for_status()
-    except requests.exceptions.HTTPError as e:
-        if e.response is not None and e.response.status_code == 429:
-            print("[warn] jooble: daily limit hit (429) — skipping until midnight UTC")
-            return
-        raise
-    resp = r.json()
+    # ResultOnPage=100: the API's default page is ~30, and the Arabic
+    # keywords hit that cap while fresher jobs sit deeper in the pool —
+    # one bigger page costs the same single daily-quota call as a small
+    # one. radius=40 matches his Jooble email alerts (Cairo, 40 km).
+    resp = _jooble_post({"keywords": kw, "location": "Cairo, Egypt",
+                         "radius": "40", "ResultOnPage": 100})
+    if resp is None:
+        return
     jobs = resp.get("jobs", [])
     kept = 0
     places = []
