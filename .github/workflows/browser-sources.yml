@@ -19,7 +19,11 @@ jobs:
         with: { python-version: "3.12" }
       - run: pip install -r requirements.txt
       - run: playwright install --with-deps chromium
-      - run: python job_bot.py
+      # Headed Chromium under xvfb: headless browsers are fingerprinted by
+      # Cloudflare, a headed one sometimes passes where headless 403s.
+      # If xvfb/headed fails, fall back to a plain headless run (queue-only
+      # always exits 0, so the fallback only triggers on a real failure).
+      - run: xvfb-run -a env JOBBOT_HEADED=1 python job_bot.py || python job_bot.py
         env:
           JOBBOT_QUEUE_ONLY: "1"
           JOBBOT_QUEUE_FILE: browser_queue.json

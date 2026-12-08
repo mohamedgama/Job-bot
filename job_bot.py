@@ -774,7 +774,17 @@ def shaghalni_all(keywords, browser=None):
                 title = str(it.get("title") or it.get("short_title") or "").strip()
                 if not title:
                     continue
-                if job_base is not False and job_base is not None and it.get("slug"):
+                # Direct job link: the API used to give a 'slug' (gone now)
+                # and now gives 'job_url' instead — use it when it looks
+                # like a real job page, else fall back to the slug/search
+                # link as before.
+                ju = str(it.get("job_url") or "")
+                if ju and ("وظائف" in ju or "/job" in ju.lower()) and "searchStr" not in ju:
+                    link = ju if ju.startswith("http") else up.urljoin(
+                        "https://www.shaghalni.com", ju)
+                    link = link.split("?")[0]
+                    note = ""
+                elif job_base is not False and job_base is not None and it.get("slug"):
                     link = ("https://www.shaghalni.com/" + (up.quote(job_base) + "/" if job_base else "")
                             + up.quote(str(it["slug"])))
                     note = ""
@@ -868,7 +878,14 @@ def get_browser():
     from playwright.sync_api import sync_playwright
     if _BROWSER["browser"] is None:
         _BROWSER["pw"] = sync_playwright().start()
-        _BROWSER["browser"] = _BROWSER["pw"].chromium.launch()
+        # JOBBOT_HEADED=1: headed Chromium (under xvfb on GitHub runners).
+        # Headless browsers are fingerprinted by Cloudflare; a headed one
+        # looks like a real user and sometimes passes where headless 403s.
+        # The arg strips the headless automation flag in both modes.
+        headed = os.environ.get("JOBBOT_HEADED") == "1"
+        _BROWSER["browser"] = _BROWSER["pw"].chromium.launch(
+            headless=not headed,
+            args=["--disable-blink-features=AutomationControlled"])
     return _BROWSER["browser"]
 
 
@@ -1692,25 +1709,40 @@ def queue_only_main():
             for src in BROWSER_QUEUE_SOURCES:
                 name = getattr(src, "__name__", "src")
                 n_raw = n_kept = 0
+                drops = {}
+                samples = []
+
+                def _drop(reason):
+                    drops[reason] = drops.get(reason, 0) + 1
+
                 try:
                     for j in _iter_source(src, KEYWORDS, browser=browser):
                         n_raw += 1
+                        if len(samples) < 3:
+                            samples.append(f"{j.get('title', '')} | "
+                                         f"{j.get('company', '')} | {j.get('url', '')}")
                         if not j.get("url") or not j.get("title"):
+                            _drop("no-url-title")
                             continue
                         if j["url"] in have_urls or j["url"] in batch:
+                            _drop("dup-in-queue")
                             continue
                         if is_blocked_company(j.get("company") or "", blocked):
+                            _drop("blocked-company")
                             continue
                         k1, k2 = same_job_key(j), _dedup_key_v2(j)
                         if (j["url"] in seen or j["url"] in applied_urls
                                 or (k1 and (k1 in seen or k1 in applied_keys))
                                 or (k2 and (k2 in seen or k2 in applied_keys))):
+                            _drop("seen-or-applied")
                             continue
                         low = j["title"].lower()
                         if is_excluded(low) or (j.get("snippet")
                                                 and is_excluded(j["snippet"].lower())):
+                            _drop("excluded")
                             continue
                         if not j.get("trusted") and not is_relevant(low):
+                            _drop("irrelevant")
                             continue
                         batch.add(j["url"])
                         if k1:
@@ -1724,7 +1756,10 @@ def queue_only_main():
                 except Exception as e:
                     print(f"[warn] {name}: {e}")
                 per_source[name] = (n_raw, n_kept)
-                print(f"[info] queue-only {name}: {n_raw} raw, {n_kept} new queued")
+                print(f"[info] queue-only {name}: {n_raw} raw, {n_kept} new queued, "
+                      f"drops: {drops}")
+                for s in samples:
+                    print(f"[info] queue-only {name} sample: {s[:200]}")
     finally:
         close_browser()
     merged = existing + new_jobs
