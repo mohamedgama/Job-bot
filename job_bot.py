@@ -1187,8 +1187,16 @@ BROWSER_SOURCES = [
 # (both Cloudflare-blocked on plain requests). jobzella_all is OUT of scope
 # (user decision) and stays out. The GitHub run only COLLECTS into
 # browser_queue.json; the VM run drains it and sends (see queue_only_main).
+# indeed_b / glassdoor_b are NOT in this list: two live GitHub runs
+# (headless AND headed Chromium under xvfb, 2026-12-08) both 403'd on
+# every keyword — Indeed with Cloudflare "just a moment", Glassdoor with
+# a sign-in wall ("please sign in to continue", and no login is approved
+# for the bot). No free workaround is left to try (headed browser was the
+# last one; residential proxies are paid). Their definitions stay above so
+# they can return if the wall ever lifts. Bayt stays in the list: it 403s
+# most runs but historically passed ~0-1/run, so it is worth the ~2 min.
 BROWSER_QUEUE_SOURCES = [
-    shaghalni_all, bayt_b, indeed_b, glassdoor_b,
+    shaghalni_all, bayt_b,
 ]
 
 
