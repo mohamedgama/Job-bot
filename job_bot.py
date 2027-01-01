@@ -84,7 +84,10 @@ CHAT = os.environ.get("TELEGRAM_CHAT_ID", "")
 # file OUTSIDE the repo: the repo is public, so it must never go into
 # seen.json. GitHub runs always have both env vars set, so they are
 # unaffected by all of this.
-CHAT_FILE = Path.home() / "workspace" / "jobbot" / ".telegram_chat_id"
+# Absolute path, NOT Path.home(): systemd services run with HOME=/root by
+# default, which hid this file from 2026-12-30 to 2027-01-01 — the bot ran
+# every 5 min but sent nothing (387 "chat id unknown" warnings).
+CHAT_FILE = Path("/home/hatch/workspace/jobbot/.telegram_chat_id")
 _TG_HELPER = None
 
 
